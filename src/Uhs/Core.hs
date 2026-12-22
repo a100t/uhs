@@ -6,9 +6,9 @@
 
 module Uhs.Core
   ( Literal(..), Expr(..), Bind(..), Clause(..), Right(..), Pattern(..)
-  , ConInfo(..), CoreModule(..), desugarModule, liveProgram
+  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, freeVarsExpr
   , LModule(..), LClosure(..), LKind(..), LExpr(..), LBind(..), LClause(..)
-  , LRight(..), IntTerm(..), IntBody(..), NativeType(..), foreignClosures, closureConvert, closureConvertWith
+  , LRight(..), IntTerm(..), IntBody(..), Entry(..), NativeType(..), foreignClosures, closureConvert, closureConvertWith
   ) where
 
 import qualified Uhs.Ast as A
@@ -27,6 +27,7 @@ data Expr
   | Lam String Expr
   | Let [Bind] Expr
   | Match [Expr] [Clause]
+  | RunKernel [Expr] String -- private, demand-checked scalar loop from extraction
 
 data Bind = Bind String Expr
 
@@ -68,6 +69,7 @@ liveProgram root (CoreModule binds constructors) =
     refs (Lam _ body) more = refs body more
     refs (Let bs body) more = foldr (\(Bind _ e) -> refs e) (refs body more) bs
     refs (Match xs rows) more = foldr refs (foldr clause more rows) xs
+    refs (RunKernel args _) more = foldr refs more args
     refs _ more = more
     clause (Clause _ (Body e)) more = refs e more
     clause (Clause _ (Trial e)) more = refs e more
@@ -83,6 +85,8 @@ data LClosure = LClosure String LKind [String] [String] LExpr
 
 data LKind = LFun | LThunk
 
+data Entry = Replace LExpr | Checked IntBody
+
 data LExpr
   = LVar String
   | LLit Literal
@@ -94,6 +98,7 @@ data LExpr
   | LStrict String LExpr LExpr
   | LMatch [LExpr] [LClause]
   | LWorker IntBody
+  | LChecked IntBody LExpr
   | LKernel [Bool] String
   | LForeign String [NativeType] NativeType
 
@@ -405,6 +410,18 @@ desugarListComp :: A.HsExpr -> [A.HsStmt] -> D Expr
 desugarListComp body [] = do
   body' <- desugarExpr body
   pure (listExpression [body'])
+-- A variable generator never fails. Its singleton output is a map, and
+-- trailing guards filter the input in source order, without allocating a
+-- singleton and an append thunk for each element.
+desugarListComp body (A.HsGenStmt _ (A.PVar _ n) xs:rest) | all isGuard rest = do
+  source <- desugarExpr xs
+  guards <- mapM desugarExpr [g | A.HsExprStmt _ g <- rest]
+  value <- desugarExpr body
+  let apply f e input = App (App (Var f) (Lam n e)) input
+  pure (apply "map" value (foldl (\acc g -> apply "filter" g acc) source guards))
+  where
+    isGuard (A.HsExprStmt _ _) = True
+    isGuard _ = False
 desugarListComp body (qual : rest) = case qual of
   A.HsGenStmt _ pat expr -> do
     expr' <- desugarExpr expr
@@ -541,7 +558,7 @@ closureConvert = closureConvertWith (\_ _ _ -> Nothing)
 
 -- Select workers before allocating any lazy argument closures. An ineligible
 -- definition takes exactly the same conversion path as an unoptimized one.
-closureConvertWith :: (String -> [String] -> Expr -> Maybe LExpr) -> CoreModule -> Either String LModule
+closureConvertWith :: (String -> [String] -> Expr -> Maybe Entry) -> CoreModule -> Either String LModule
 closureConvertWith select (CoreModule binds constructors) =
   case duplicateTopNames binds of
     Just name -> Left ("duplicate top-level binding for '" ++ name ++ "'")
@@ -561,13 +578,14 @@ duplicateTopNames = check Vacant
 bindName :: Bind -> String
 bindName (Bind name _) = name
 
-convertTopBind :: (String -> [String] -> Expr -> Maybe LExpr) -> Bind -> C ()
+convertTopBind :: (String -> [String] -> Expr -> Maybe Entry) -> Bind -> C ()
 convertTopBind select (Bind name expr) = case expr of
   Lam _ _ -> do
     let (params, body) = lambdaSpine expr
     body' <- case select name params body of
       Nothing -> convertExpr params body
-      Just worker -> pure worker
+      Just (Replace worker) -> pure worker
+      Just (Checked worker) -> fmap (LChecked worker) (convertExpr params body)
     addClosure (LClosure name LFun [] params body')
   _ -> do
     body' <- convertExpr [] expr
@@ -585,6 +603,13 @@ convertExpr :: [String] -> Expr -> C LExpr
 convertExpr available expr = case expr of
   Var name -> pure (LVar name)
   Lit literal -> pure (LLit literal)
+  RunKernel args code -> do
+    -- As with user functions, keep argument evaluation in the entry. A
+    -- consumer inside a lazy tuple must not force its bounds at allocation.
+    name <- freshClosureName
+    let n = length args
+    addClosure (LClosure name LFun [] (replicate n "") (LKernel (replicate n False) code))
+    convertApp available (Var name) args
   -- A nonrecursive binding explicitly forced by seq needs neither an
   -- updatable closure nor a second thunk around the continuation.
   Let [Bind n rhs] (App (App (Var "seq") (Var v)) body)
@@ -724,6 +749,7 @@ freeVarsExpr :: Expr -> [String]
 freeVarsExpr expr = case expr of
   Var name -> [name]
   Lit _ -> []
+  RunKernel args _ -> uniqueNames (concatMap freeVarsExpr args)
   App _ _ -> uniqueNames (appVars expr [])
   Lam param body -> filter (/= param) (freeVarsExpr body)
   Let binds body ->

@@ -642,6 +642,10 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
   if null pairs && null contexts && not needsStack then pure ds else mapM (rewrite choices) ds
   where
     uses = methodUses ev
+    -- Identify the library binding by its globally unique ID, not the
+    -- spelling at the call site (which may be qualified or shadowed).
+    reductions = [(v,(op,zero)) | (n,op,zero) <- [("sum","+",0),("product","*",1)],
+                  Just v <- [lookup ("\0base:" ++ n) own]]
     stackFunction n = isQualifiedFunction n && take 7 (qualifiedFamily n) == "@stack:"
     rewrite choices (HsFunBind s ms) = fmap (HsFunBind s) (mapM (rewriteMatch choices) ms)
     rewrite choices d = fixDecl (table choices Nothing) d
@@ -1051,9 +1055,14 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
             (HsCon sp ["#Uhs.Base.Just"]) (HsApp sp (HsVar sp ["const"]) (HsCon sp ["#Uhs.Base.Nothing"])))
         (op,t) -> exceptionUse own sp op t
       pure [(useKey sp n,expr)]
-    select (sp,n,ty) | isQualifiedFunction n = do
-      dict <- contextEvidence sp (qualifiedFamily n) (applySubst sub ty)
-      pure [(useKey sp n,HsApp sp (HsVar sp [n]) dict)]
+    select (sp,n,ty) | isQualifiedFunction n =
+      let sig = applySubst sub ty
+      in case (lookup n reductions,sig) of
+        (Just (op,z),TFun (TList t) r) | t == tInt && r == tInt ->
+          Right [(useKey sp n,foldl (HsApp sp) (HsVar sp ["foldr"]) [HsVar sp [op],HsIntLit sp z])]
+        _ -> do
+          dict <- contextEvidence sp (qualifiedFamily n) sig
+          pure [(useKey sp n,HsApp sp (HsVar sp [n]) dict)]
     select (sp,n,ty) | n `elem` monoidMethods = do
       let arg = case (n,applySubst sub ty) of
             ("mconcat",TFun _ r) -> r

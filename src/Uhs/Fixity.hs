@@ -14,7 +14,7 @@ data RecordShape = RecordShape Span String String [String]
 
 defaultFixities :: Fixities
 defaultFixities =
-  [ ("$", (0, 'r')), ("$!", (0, 'r')), ("&", (1, 'l'))
+  [ ("$", (0, 'r')), ("$!", (0, 'r')), ("seq", (0, 'r')), ("&", (1, 'l'))
   , (">>=", (1, 'l')), (">>", (1, 'l'))
   , ("||", (2, 'r')), ("&&", (3, 'r')), ("<|>", (3, 'l'))
   , ("==", (4, 'n')), ("/=", (4, 'n')), ("<", (4, 'n')), ("<=", (4, 'n'))

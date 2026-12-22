@@ -40,6 +40,18 @@ static size_t uhs_heapW = UHS_HEAP_WORDS;
 static size_t uhs_stackW = 1 << 16;     /* words */
 static size_t uhs_gc_count = 0;
 
+/* Compile the runtime with -DUHS_STATS to measure allocation separately
+   from timings. The ordinary runtime has no per-allocation counters. */
+#ifdef UHS_STATS
+static uint64_t uhs_cells, uhs_words, uhs_limb_requests, uhs_limb_mallocs;
+static void uhs_stats(void) {
+  fprintf(stderr,"UHS cells=%llu bytes=%llu collections=%zu space_bytes=%zu limb_requests=%llu limb_mallocs=%llu\n",
+    (unsigned long long)uhs_cells,(unsigned long long)(uhs_words*sizeof(W)),
+    uhs_gc_count,uhs_heapW*sizeof(W),(unsigned long long)uhs_limb_requests,
+    (unsigned long long)uhs_limb_mallocs);
+}
+#endif
+
 /* Foreign storage has stable addresses. The collector traces handles, not
    bytes, and frees a block only when its last interior pointer is dead. */
 typedef struct UhsBlock {
@@ -350,6 +362,10 @@ W uhs_alloc(UhsRT *rt, size_t n) {
   p[1] = 0;
   rt->hp += n;
   rt->alloced += n;
+#ifdef UHS_STATS
+  ++uhs_cells;
+  uhs_words += n;
+#endif
   return (W)p;
 }
 
@@ -512,6 +528,7 @@ enum {
   L_PUTCHAR, L_GETLINE, L_GETCHAR, L_RETURN, L_BIND, L_THEN, L_FMAP,
   L_ENUMFROM, L_ENUMFROMTO, L_ENUMFROMTHEN, L_ENUMFROMTHENTO,
   L_RANGE_LENGTH, L_SUM_RANGE, L_SUM_MAP_RANGE,
+  L_COUNT_IF, L_FLAT_COUNT, L_FLAT_LENGTH, L_LAST_TAKE,
 
   L_H_APPEND = 200, L_H_APPLY, L_H_MAP, L_H_FILTER, L_H_CONCAT,
   L_H_CONCATMAP, L_H_FOLDR, L_H_ENUMFROM, L_H_ENUMFROMTO,
@@ -625,6 +642,10 @@ UHS_STATIC_FUN(enumfromthento, L_ENUMFROMTHENTO, 3, "enumFromThenTo");
 UHS_STATIC_FUN(rangeLength, L_RANGE_LENGTH, 2, "rangeLength");
 UHS_STATIC_FUN(sumRange, L_SUM_RANGE, 2, "sumRange");
 UHS_STATIC_FUN(sumMapRange, L_SUM_MAP_RANGE, 3, "sumMapRange");
+UHS_STATIC_FUN(countIf, L_COUNT_IF, 2, "countIf");
+UHS_STATIC_FUN(flatCount, L_FLAT_COUNT, 3, "flatCount");
+UHS_STATIC_FUN(flatLength, L_FLAT_LENGTH, 2, "flatLength");
+UHS_STATIC_FUN(lastTake, L_LAST_TAKE, 2, "lastTake");
 UHS_STATIC_FUN(numAdd,L_NADD,2,"num+");
 UHS_STATIC_FUN(numSub,L_NSUB,2,"num-");
 UHS_STATIC_FUN(numMul,L_NMUL,2,"num*");
@@ -1262,7 +1283,19 @@ static double uhs_double_pow(double x, double y) {
    type, never by waiting until *after* an overflowing machine operation.
    Temporary unsigned magnitudes are little-endian base 2^32 and own their
    storage. No pointers into the moving heap survive a numeric operation. */
-typedef struct { size_t n; uint32_t *v; int neg; } UhsZ;
+typedef struct { size_t n; uint32_t *v; int neg; unsigned slot; } UhsZ;
+/* A small non-moving arena for arithmetic scratch space. Operations may
+   release inputs out of order; each live magnitude owns one slot. Large
+   temporaries and arena exhaustion fall back to independent storage. No
+   reference into this arena ever escapes into a persistent Integer. */
+enum { UHS_Z_SLOTS = 16, UHS_Z_LIMBS = 32 };
+static uint32_t uhs_z_arena[UHS_Z_SLOTS][UHS_Z_LIMBS];
+static unsigned uhs_z_busy;
+
+static void uhs_z_free(UhsZ z) {
+  if (z.slot) uhs_z_busy &= ~z.slot;
+  else free(z.v);
+}
 static W uhs_buffer(UhsRT *, int64_t, int);
 
 static int uhs_is_big(W a) {
@@ -1271,7 +1304,22 @@ static int uhs_is_big(W a) {
 
 static UhsZ uhs_z_alloc(size_t n) {
   if (n > SIZE_MAX / 64 || n > INT64_MAX / 64) uhs_die("Integer too large");
-  UhsZ z = {n,calloc(n ? n : 1,sizeof(uint32_t)),0};
+#ifdef UHS_STATS
+  ++uhs_limb_requests;
+#endif
+  if (n <= UHS_Z_LIMBS) {
+    for (unsigned i = 0; i < UHS_Z_SLOTS; ++i) {
+      unsigned bit = 1u << i;
+      if (uhs_z_busy & bit) continue;
+      uhs_z_busy |= bit;
+      memset(uhs_z_arena[i],0,(n ? n : 1)*sizeof(uint32_t));
+      return (UhsZ){n,uhs_z_arena[i],0,bit};
+    }
+  }
+#ifdef UHS_STATS
+  ++uhs_limb_mallocs;
+#endif
+  UhsZ z = {n,calloc(n ? n : 1,sizeof(uint32_t)),0,0};
   if (!z.v) uhs_die("out of memory (Integer)");
   return z;
 }
@@ -1316,7 +1364,7 @@ static W uhs_z_box(UhsRT *rt, UhsZ z) {
     node[2] = (W)z.neg;
     memcpy(((UhsBlock *)node[1])->data,z.v,z.n*sizeof(uint32_t));
   }
-  free(z.v);
+  uhs_z_free(z);
   return result;
 }
 
@@ -1330,7 +1378,7 @@ static int uhs_mag_cmp(UhsZ a, UhsZ b) {
 static int uhs_z_compare(W a, W b) {
   UhsZ x = uhs_z_value(a), y = uhs_z_value(b);
   int r = x.neg != y.neg ? y.neg-x.neg : x.neg ? uhs_mag_cmp(y,x) : uhs_mag_cmp(x,y);
-  free(x.v); free(y.v);
+  uhs_z_free(x); uhs_z_free(y);
   return r;
 }
 
@@ -1438,7 +1486,7 @@ static UhsZ uhs_mag_div(UhsZ *x, UhsZ y) {
       d.v[j] = (d.v[j] >> 1) | (j+1 < d.n ? d.v[j+1] << 31 : 0);
     uhs_z_trim(&d);
   }
-  free(d.v);
+  uhs_z_free(d);
   uhs_z_trim(&q);
   return q;
 }
@@ -1455,7 +1503,7 @@ static double uhs_z_ratio(UhsZ x, UhsZ y, int single) {
   if (e < 1-limit-precision) return neg ? -0.0 : 0.0;
   UhsZ aligned = e >= 0 ? uhs_mag_shift(y,(size_t)e) : uhs_mag_shift(x,(size_t)-e);
   if ((e >= 0 ? uhs_mag_cmp(x,aligned) : uhs_mag_cmp(aligned,y)) < 0) --e;
-  free(aligned.v);
+  uhs_z_free(aligned);
   if (e < 2-limit) e = 2-limit;
   int scale = precision-1-(int)e;
   UhsZ a = uhs_mag_shift(x,scale > 0 ? (size_t)scale : 0);
@@ -1464,12 +1512,40 @@ static double uhs_z_ratio(UhsZ x, UhsZ y, int single) {
   int cmp = uhs_mag_cmp(twice,b);
   uint64_t n = uhs_z_low(q);
   if (cmp > 0 || (cmp == 0 && (n & 1))) ++n;
-  free(a.v); free(b.v); free(q.v); free(twice.v);
+  uhs_z_free(a); uhs_z_free(b); uhs_z_free(q); uhs_z_free(twice);
   double value = ldexp((double)n,-scale);
   return neg ? -value : value;
 }
 
+static int uhs_checked(int op, int64_t x, int64_t y, int64_t *out) {
+  switch (op) {
+    case L_ZADD: return uhs_zadd64(x,y,out);
+    case L_ZSUB: return uhs_zsub64(x,y,out);
+    case L_ZMUL: return uhs_zmul64(x,y,out);
+    case L_ZQUOT: case L_ZDIV: case L_ZREM: case L_ZMOD: {
+      if (!y || (x == INT64_MIN && y == -1)) return 0;
+      int64_t q = x/y, r = x%y;
+      if ((op == L_ZDIV || op == L_ZMOD) && r && ((r < 0) != (y < 0))) {
+        --q;
+        r += y;
+      }
+      *out = op == L_ZDIV || op == L_ZQUOT ? q : r;
+      return 1;
+    }
+    default: return 0;
+  }
+}
+
 static W uhs_integer_op(UhsRT *rt, int op, W a, W b) {
+  /* Stay in the canonical small representation only when the exact
+     mathematical result fits. No signed overflow, even at INT64_MIN. */
+  if (uhs_is_int_value(a)) {
+    int64_t p = uhs_int_value(a), r;
+    if (op == L_ZNARROW || (op == L_ZABS && p >= 0)) return a;
+    if ((op == L_ZNEG || op == L_ZABS) && p != INT64_MIN) return uhs_mk_int(rt,-p);
+    if (b && uhs_is_int_value(b) && uhs_checked(op,p,uhs_int_value(b),&r))
+      return uhs_mk_int(rt,r);
+  }
   UhsZ x = uhs_z_value(a);
   if (op == L_ZABS || op == L_ZNEG) {
     x.neg = op == L_ZNEG && x.n && !x.neg;
@@ -1477,13 +1553,13 @@ static W uhs_integer_op(UhsRT *rt, int op, W a, W b) {
   }
   if (op == L_ZNARROW) {
     uint64_t bits = uhs_z_low(x);
-    free(x.v);
+    uhs_z_free(x);
     return uhs_mk_int(rt,uhs_bits_to_i64(x.neg ? 0-bits : bits));
   }
   UhsZ y = uhs_z_value(b), r;
   if (op == L_RATIO_D || op == L_RATIO_F) {
     double d = uhs_z_ratio(x,y,op == L_RATIO_F);
-    free(x.v); free(y.v);
+    uhs_z_free(x); uhs_z_free(y);
     return op == L_RATIO_F ? uhs_mk_float(rt,(float)d) : uhs_mk_double(rt,d);
   }
   if (op == L_ZPOW) {
@@ -1492,9 +1568,9 @@ static W uhs_integer_op(UhsRT *rt, int op, W a, W b) {
     uint64_t count = y.n > 2 ? 2+(y.v[0]&1) : uhs_z_low(y);
     r = uhs_z_value(UHS_MKINT(1));
     while (count) {
-      if (count & 1) { UhsZ t = uhs_z_mul(r,x); free(r.v); r = t; }
+      if (count & 1) { UhsZ t = uhs_z_mul(r,x); uhs_z_free(r); r = t; }
       count >>= 1;
-      if (count) { UhsZ t = uhs_z_mul(x,x); free(x.v); x = t; }
+      if (count) { UhsZ t = uhs_z_mul(x,x); uhs_z_free(x); x = t; }
     }
   } else if (op == L_ZMUL) r = uhs_z_mul(x,y);
   else if (op == L_ZADD || op == L_ZSUB) {
@@ -1508,13 +1584,13 @@ static W uhs_integer_op(UhsRT *rt, int op, W a, W b) {
     if ((op == L_ZDIV || op == L_ZMOD) && different && x.n) {
       UhsZ minusOne = uhs_z_value(UHS_MKINT(-1));
       UhsZ rounded = uhs_z_add(q,minusOne), residue = uhs_z_add(x,y);
-      free(q.v); free(minusOne.v); free(x.v);
+      uhs_z_free(q); uhs_z_free(minusOne); uhs_z_free(x);
       q = rounded; x = residue;
     }
     if (op == L_ZQUOT || op == L_ZDIV) r = q;
     else { r = x; x = q; }
   }
-  free(x.v); free(y.v);
+  uhs_z_free(x); uhs_z_free(y);
   return uhs_z_box(rt,r);
 }
 
@@ -1931,6 +2007,48 @@ static W uhs_b_andor(UhsRT *rt, W xs, int is_and) {
   return result;
 }
 
+/* Stream a flat map and/or filter into a counter. Only the predicate may
+   force elements. Keep cursors in the frame across user calls and GC. */
+static W uhs_count(UhsRT *rt, W pred, W mapper, W xs) {
+  W s[] = {pred,mapper,xs,0};
+  UhsFrame frame = {rt->frames,s,4};
+  uint64_t count = 0;
+  rt->frames = &frame;
+  for (;;) {
+    s[2] = uhs_eval(rt,s[2]);
+    if (uhs_info_at((W *)s[2])->tag == 3) break;
+    W x = ((W *)s[2])[1];
+    s[2] = ((W *)s[2])[2];
+    if (s[1] == (W)uhs_fun_show && uhs_is_int_value(x)) {
+      /* Consume the decimal characters directly. No temporary String,
+         formatting buffer allocation, or signed negation of INT64_MIN. */
+      int64_t n = uhs_int_value(x);
+      uint64_t m = n < 0 ? 0-(uint64_t)n : (uint64_t)n;
+      unsigned char digits[21];
+      size_t len = 0;
+      do { digits[len++] = (unsigned char)('0'+m%10); m /= 10; } while (m);
+      if (n < 0) digits[len++] = '-';
+      if (!s[0]) count += len;
+      else while (len) {
+        W ch = UHS_MKCHAR(digits[--len]);
+        count += uhs_expect_bool(rt,uhs_apply(rt,s[0],ch));
+      }
+    } else if (!s[1]) {
+      count += uhs_expect_bool(rt,uhs_apply(rt,s[0],x));
+    } else {
+      s[3] = uhs_apply(rt,s[1],x);
+      for (;;) {
+        s[3] = uhs_eval(rt,s[3]);
+        if (uhs_info_at((W *)s[3])->tag == 3) break;
+        if (!s[0] || uhs_expect_bool(rt,uhs_apply(rt,s[0],((W *)s[3])[1]))) ++count;
+        s[3] = ((W *)s[3])[2];
+      }
+    }
+  }
+  rt->frames = frame.next;
+  return uhs_mk_int(rt,uhs_bits_to_i64(count));
+}
+
 static W uhs_b_reverse(UhsRT *rt, W xs) {
   UhsRoot rx, ra;
   W acc = UHS_NIL;
@@ -2271,7 +2389,7 @@ static void uhs_render(UhsRT *rt, W value, UhsBuf *out, const char *shape) {
     for (size_t i = start, j = buf.size-1; i < j; ++i,--j) {
       char tmp = buf.data[i]; buf.data[i] = buf.data[j]; buf.data[j] = tmp;
     }
-    free(z.v);
+    uhs_z_free(z);
   } else if (uhs_is_int_value(value)) {
     char text[64];
     (void)snprintf(text, sizeof(text), "%lld", (long long)uhs_int_value(value));
@@ -3013,9 +3131,9 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
         UhsZ den = uhs_mag_shift(one,e < 0 ? (size_t)-e : 0);
         num.neg = m.neg;
         d = uhs_z_ratio(num,den,label == L_ENCODE_F);
-        free(num.v); free(one.v); free(den.v);
+        uhs_z_free(num); uhs_z_free(one); uhs_z_free(den);
       }
-      free(m.v);
+      uhs_z_free(m);
       result = label == L_ENCODE_F ? uhs_mk_float(rt,(float)d) : uhs_mk_double(rt,d);
       break;
     }
@@ -3252,6 +3370,23 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
       else if ((uhs_info_at((W *)a))->tag == 2) result = UHS_FALSE;
       else uhs_die("null: expected list");
       break;
+    case L_COUNT_IF: result = uhs_count(rt,a,0,b); break;
+    case L_FLAT_COUNT: result = uhs_count(rt,a,b,c); break;
+    case L_FLAT_LENGTH: result = uhs_count(rt,0,a,b); break;
+    case L_LAST_TAKE: {
+      int64_t limit = uhs_expect_int(rt,a);
+      c = 0;
+      while (limit > 0) {
+        --limit;
+        b = uhs_eval(rt,b);
+        if (uhs_info_at((W *)b)->tag == 3) break;
+        c = ((W *)b)[1];
+        b = ((W *)b)[2];
+      }
+      if (!c) uhs_die("last: empty list");
+      result = c;
+      break;
+    }
     case L_LENGTH: {
       int64_t length = 0;
       UhsRoot rx;
@@ -3953,6 +4088,9 @@ void uhs_register_static(W *cell) {
 }
 
 int uhs_main(int argc, char **argv, UhsRT *rt) {
+#ifdef UHS_STATS
+  atexit(uhs_stats);
+#endif
   uhs_argc_v = argc;
   uhs_argv_v = argv;
   uhs_init(rt);

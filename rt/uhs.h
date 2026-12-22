@@ -196,11 +196,43 @@ static inline int64_t uhs_bits_to_i64(uint64_t u) {
   return i;
 }
 
+/* Exact Integer fast path. Failure asks the caller to retry in the full
+   limb representation. No overflowing signed expression is evaluated. */
+static inline int uhs_zadd64(int64_t x, int64_t y, int64_t *out) {
+  int64_t z = uhs_bits_to_i64((uint64_t)x + (uint64_t)y);
+  if ((x < 0) == (y < 0) && (x < 0) != (z < 0)) return 0;
+  *out = z;
+  return 1;
+}
+static inline int uhs_zsub64(int64_t x, int64_t y, int64_t *out) {
+  int64_t z = uhs_bits_to_i64((uint64_t)x - (uint64_t)y);
+  if ((x < 0) != (y < 0) && (x < 0) != (z < 0)) return 0;
+  *out = z;
+  return 1;
+}
+static inline int uhs_zmul64(int64_t x, int64_t y, int64_t *out) {
+#if defined(__GNUC__) && (__GNUC__ >= 5) || defined(__clang__)
+  return !__builtin_mul_overflow(x,y,out);
+#else
+  uint64_t a = x < 0 ? 0-(uint64_t)x : (uint64_t)x;
+  uint64_t b = y < 0 ? 0-(uint64_t)y : (uint64_t)y;
+  uint64_t limit = (uint64_t)INT64_MAX + ((x < 0) != (y < 0));
+  if (b && a > limit/b) return 0;
+  *out = x*y;
+  return 1;
+#endif
+}
+
 /* The compiler proves m > 0. A signed remainder needs at most one
    correction and the divisor remains visible for constant strength reduction. */
 static inline uint64_t uhs_mod_positive(uint64_t bits, int64_t m) {
   int64_t r = uhs_bits_to_i64(bits) % m;
   return (uint64_t)(r < 0 ? r + m : r);
+}
+
+static inline uint64_t uhs_div_positive(uint64_t bits, int64_t m) {
+  int64_t x = uhs_bits_to_i64(bits);
+  return (uint64_t)(x/m) - (x%m < 0);
 }
 
 static inline uint64_t uhs_abs_bits(uint64_t bits) {

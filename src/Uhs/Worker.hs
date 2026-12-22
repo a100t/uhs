@@ -1,5 +1,5 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
 
@@ -8,6 +8,30 @@ selectWorker :: String -> [String] -> Expr -> Maybe IntBody
 selectWorker name params expr = case workerBody name params expr of
   Right body | all (demanded body) [1..length params] -> Just body
   _ -> Nothing
+
+-- Reuse the demand proof for Integer. Only tail calls are admissible here:
+-- a failing machine operation restarts the pure, boxed implementation.
+selectExact :: String -> [String] -> Expr -> Maybe IntBody
+selectExact name params expr = case selectWorker name params (lower expr) of
+  Just body | valid body -> Just body
+  _ -> Nothing
+  where
+    lower (Var n) = Var (maybe n id (lookup n operations))
+    lower (App f x) = App (lower f) (lower x)
+    lower (Let bs x) = Let [Bind n (lower rhs) | Bind n rhs <- bs] (lower x)
+    lower (Match xs cs) = Match (map lower xs) (map clause cs)
+    lower e = e
+    clause (Clause ps (Body x)) = Clause ps (Body (lower x))
+    clause (Clause ps (Guards gs)) = Clause ps (Guards [(lower a,lower b) | (a,b) <- gs])
+    clause c = c
+    operations = [("\0io:integerAdd","+"),("\0io:integerSub","-"),("\0io:integerMul","*"),("\0io:integerMod","mod")]
+    simple (KCall _) = False
+    simple (KBin op a b) = op `elem` ["+","-","*","mod"] && simple a && simple b
+    simple _ = True
+    valid (KReturn (KCall args)) = all simple args
+    valid (KReturn v) = simple v
+    valid (KLet _ v body) = simple v && valid body
+    valid (KIf _ a b t f) = simple a && simple b && valid t && valid f
 
 -- A parameter may be unboxed only if every returning path demands it.
 -- The recursive case is induction on finite evaluations: each completed
@@ -86,6 +110,9 @@ lowerTerm self arity env = term
     term (Var name) = case lookup name env of
       Just i -> Right (KSlot i)
       Nothing -> Left ()
+    term (App (App (Var op) x) (Lit (LInt d))) | op `elem` ["div","mod","quot","rem"] && d > 0 = do
+      a <- term x
+      pure (KBin op a (KLit d))
     term (App (App (Var op) a) b) | op `elem` ["+","-","*"] = do
       x <- term a
       y <- term b

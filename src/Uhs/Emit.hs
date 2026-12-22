@@ -110,6 +110,7 @@ reachable env mainName = visit Vacant [mainName]
       LVar n -> [n]
       LLit _ -> []
       LWorker _ -> []
+      LChecked _ fallback -> symbols fallback
       LKernel _ _ -> []
       LForeign _ _ _ -> []
       LApp f x -> symbols f ++ symbols x
@@ -384,6 +385,15 @@ workerValue :: IntTerm -> EM (String,String)
 workerValue term = case term of
   KSlot i -> pure ("",workerSlot i)
   KLit n -> pure ("","((uint64_t)(" ++ cIntLiteral n ++ "))")
+  KBin "mod" a (KLit m) -> do
+    (code,x) <- workerValue a
+    pure (code,"uhs_mod_positive(" ++ x ++ "," ++ show m ++ ")")
+  KBin op a (KLit m) | op `elem` ["div","quot","rem"] -> do
+    (code,x) <- workerValue a
+    let signed = "uhs_bits_to_i64(" ++ x ++ ")"
+        expr = if op == "div" then "uhs_div_positive(" ++ x ++ "," ++ show m ++ ")"
+               else "((uint64_t)(" ++ signed ++ (if op == "quot" then "/" else "%") ++ show m ++ "))"
+    pure (code,expr)
   KBin op a b -> do
     (ca,x) <- workerValue a
     (cb,y) <- workerValue b
@@ -410,15 +420,66 @@ workerArgs args = do
                      | (i,(_,value)) <- zip [0..] parts]
   pure (concatMap fst parts ++ loads)
 
+-- Keep the original boxed parameters in GC slots. Integer arithmetic is
+-- pure and the fast region allocates nothing, so overflow can always jump
+-- back to the general entry, including in the middle of a tail recursion.
+checkedCode :: Int -> IntBody -> EM String
+checkedCode arity body = do
+  code <- emit body
+  let enter i = temp i ++ "=uhs_eval(rt," ++ temp i ++ "); if (!uhs_is_int_value(" ++ temp i ++ ")) goto boxed;\n"
+        ++ "int64_t " ++ var i ++ "=uhs_int_value(" ++ temp i ++ ");\n"
+  pure ("{\n" ++ concatMap enter [1..arity] ++ "for (;;) {\n" ++ code ++ "}\n}\nboxed: ;\n")
+  where
+    var i = "a" ++ show i
+    value (KSlot i) = pure ("",var i)
+    value (KLit n) = pure ("",cIntLiteral n)
+    value (KBin "mod" a (KLit m)) = do
+      (code,x) <- value a
+      pure (code,"((int64_t)uhs_mod_positive((uint64_t)(" ++ x ++ ")," ++ show m ++ "))")
+    value (KBin op a b) = do
+      (ca,x) <- value a
+      (cb,y) <- value b
+      t <- freshTemp
+      let z = "z" ++ show t
+          fn = if op == "+" then "uhs_zadd64" else if op == "-" then "uhs_zsub64" else "uhs_zmul64"
+      pure (ca ++ cb ++ "int64_t " ++ z ++ "; if (!" ++ fn ++ "(" ++ x ++ "," ++ y ++ ",&" ++ z ++ ")) goto boxed;\n",z)
+    value _ = abort "internal error: nested call in checked worker"
+    emit (KIf op x y t f) = do
+      (cx,a) <- value x
+      (cy,b) <- value y
+      yes <- emit t
+      no <- emit f
+      let cmp = if op == "/=" then "!=" else op
+      pure (cx ++ cy ++ "if (" ++ a ++ cmp ++ b ++ ") {\n" ++ yes ++ "} else {\n" ++ no ++ "}\n")
+    emit (KLet i x rest) = do
+      (cx,a) <- value x
+      code <- emit rest
+      pure (cx ++ "int64_t " ++ var i ++ "=" ++ a ++ ";\n" ++ code)
+    emit (KReturn (KCall xs)) = do
+      parts <- mapM value xs
+      let saves = concat [c ++ "int64_t n" ++ show i ++ "=" ++ a ++ ";\n" | (i,(c,a)) <- zip [1..] parts]
+      pure (saves ++ concat [var i ++ "=n" ++ show i ++ ";\n" | i <- [1..arity]] ++ "continue;\n")
+    emit (KReturn x) = do
+      (cx,a) <- value x
+      pure (cx ++ "t[0]=uhs_mk_int(rt," ++ a ++ "); UHS_RETURN(0);\n")
+
 -- Bindings are allocated before compiling the body.  Keeping this separate
 -- makes the indices match makeEntry's node/capture/argument layout.
 emitClosureWithBindings :: ModEnv -> (Int, LClosure) -> Either String String
 emitClosureWithBindings env (lbl, LClosure _ _ captures params body) =
-  case runPass (emitIn True env bindings body) (ES firstFree 0) of
+  case runPass compile (ES firstFree 0) of
     Left err -> Left err
     Right ((code, result), ES tempCount _) ->
       Right (makeEntry lbl (length captures) (length params) tempCount result code)
   where
+    compile = case body of
+      LChecked worker fallback -> do
+        fast <- case runPass (checkedCode (length params) worker) (ES 0 0) of
+          Left err -> abort err
+          Right (text,_) -> pure text
+        (code,res) <- emitIn True env bindings fallback
+        pure (fast ++ code,res)
+      _ -> emitIn True env bindings body
     bindings = zip (captures ++ params) [1..]
     firstFree = 1 + length captures + length params
 
@@ -487,6 +548,7 @@ emitIn tail env bindings expr = case expr of
     (after,result) <- emitIn tail env ((n,slot):bindings) body
     pure (before ++ "  " ++ temp slot ++ " = uhs_eval(rt, " ++ temp slot ++ ");\n" ++ after,result)
   LWorker _ -> abort "backend: nested scalar worker"
+  LChecked _ _ -> abort "backend: nested checked worker"
   LKernel _ _ -> abort "backend: nested scalar kernel"
   LForeign _ _ _ -> abort "backend: nested foreign entry"
   LMatch scruts clauses -> emitMatch tail env bindings scruts clauses
@@ -494,6 +556,20 @@ emitIn tail env bindings expr = case expr of
 -- Fill argument registers only after the last potentially allocating
 -- expression. In particular a nested call may reuse all of the registers.
 emitKnown :: Bool -> ModEnv -> [(String,Int)] -> String -> [LExpr] -> EM (String,Int)
+emitKnown _ env bs "\0periodicSum" [f,LLit (LInt d),lo,hi] = do
+  (a,x) <- emitExpr env bs lo
+  (b,y) <- emitExpr env bs hi
+  (c,fn) <- emitExpr env bs f
+  result <- freshTemp
+  pure (a ++ b ++ c ++ "{ uint64_t lo=uhs_force_bits(rt," ++ temp x ++ ");\n"
+    ++ "  uint64_t hi=uhs_force_bits(rt," ++ temp y ++ "), sum=0;\n"
+    ++ "  if (uhs_bits_to_i64(lo)<=uhs_bits_to_i64(hi)) {\n"
+    ++ "    uint64_t width=hi-lo, period=" ++ show d ++ ";\n"
+    ++ "    for (uint64_t i=0;i<period && i<=width;++i) {\n"
+    ++ "      W arg=uhs_mk_int(rt,uhs_bits_to_i64(lo+i));\n"
+    ++ "      uint64_t v=uhs_force_bits(rt,uhs_apply(rt," ++ temp fn ++ ",arg));\n"
+    ++ "      sum+=v*(width/period+(i<=width%period));\n    }\n  }\n"
+    ++ "  " ++ temp result ++ "=uhs_mk_int(rt,uhs_bits_to_i64(sum)); }\n",result)
 emitKnown _ env bs "\0polyRange" [lo,hi,LLit (LInt p),LLit (LInt q),LLit (LInt r)] = do
   (a,x) <- emitExpr env bs lo
   (b,y) <- emitExpr env bs hi
@@ -547,6 +623,7 @@ emitRegistered tail env bindings name args = do
 saturated :: ModEnv -> [(String, Int)] -> LExpr -> [LExpr] -> Maybe (String, [LExpr])
 saturated env bs (LApp f a) args = saturated env bs f (a : args)
 saturated _ _ (LVar "\0polyRange") args | length args == 5 = Just ("\0polyRange",args)
+saturated _ _ (LVar "\0periodicSum") args | length args == 4 = Just ("\0periodicSum",args)
 saturated env bs (LVar name) args = case lookup name bs of
   Just _ -> Nothing
   Nothing -> case findName name (closureTable env) of
@@ -628,9 +705,22 @@ emitLet tail env bindings binds body = do
     allocateBinds bs [] = pure ("", bs, [])
     allocateBinds bs (b@(LBind name closureName _ _) : rest) = do
       result <- freshTemp
-      (lbl, _) <- lookupClosure env closureName
+      (lbl, closure) <- lookupClosure env closureName
       (laterCode, finalBindings, laterAllocated) <- allocateBinds ((name, result) : bs) rest
-      pure (allocClosure result lbl ++ laterCode, finalBindings, (result, b) : laterAllocated)
+      let new = if share closure then "  " ++ temp result ++ "=(W)&" ++ nodeName lbl ++ ";\n"
+                else allocClosure result lbl
+      pure (new ++ laterCode, finalBindings, (result, b) : laterAllocated)
+    -- Closed functions are immutable. Memoize closed applications only
+    -- for saturated pure scalar workers: do not retain arbitrary lists,
+    -- foreign objects or effectful computations as global roots.
+    share (LClosure _ LFun [] _ _) = True
+    share (LClosure _ LThunk [] [] expr) = closed expr 0
+    share _ = False
+    closed (LApp f (LLit (LInt _))) n = closed f (n+1)
+    closed (LVar f) n = case findName f (closureTable env) of
+      Just (_,LClosure _ LFun [] ps (LWorker _)) -> length ps == n
+      _ -> False
+    closed _ _ = False
     fillBind bs (result, LBind _ _ _ captures) = storeFields result (map (resolveCaptured bs) captures)
     resolveCaptured bs name = case lookup name bs of
       Just n -> temp n
@@ -765,6 +855,8 @@ fastBuiltins =
   [ ("\0showAs",("showAs",2))
   , ("\0rangeLength", ("rangeLength",2)), ("\0sumRange", ("sumRange",2))
   , ("\0sumMapRange", ("sumMapRange",3))
+  , ("\0countIf",("countIf",2)), ("\0flatCount",("flatCount",3))
+  , ("\0flatLength",("flatLength",2)), ("\0lastTake",("lastTake",2))
   , ("round",("round",1)), ("intToFloat",("intToFloat",1))
   , ("num+",("numAdd",2)), ("num-",("numSub",2)), ("num*",("numMul",2)), ("num^",("numPow",2))
   , ("plusPtr",("plusPtr",2)), ("castPtr",("castPtr",1)), ("peekDouble",("peekDouble",1))

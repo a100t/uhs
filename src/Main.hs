@@ -193,7 +193,9 @@ finishProgram optimize (Linked _ state env interfaces groups table) = do
       platform = any (\(n,_) -> n `elem` ["System.Process","System.Environment","System.Directory","Uhs.Time"]) interfaces
   core <- phase "CORE" (desugarModule (HsModule noSpan Nothing [] [] ds))
   let live = liveProgram mainName core
-  LModule closures tops cons <- phase "CORE" (if optimize then optimizeModule (TypeInfo env) ds live else closureConvert live)
+      prelude = [(key,n) | Just (Interface items _) <- [lookup "Uhs.Base" interfaces],
+                  Export 'v' n key _ _ <- items,n `elem` ["take","last","drop"]]
+  LModule closures tops cons <- phase "CORE" (if optimize then optimizeModule prelude (TypeInfo env) ds live else closureConvert live)
   native <- phase "CORE" (foreignClosures ds)
   code <- phase "CODEGEN" (emitModule mainName (LModule (native ++ closures) tops cons))
   pure (if platform then platformFlag ++ code else code)

@@ -4,11 +4,11 @@ module Uhs.EGraph (optimizeModule) where
 
 import Uhs.Core
 import Uhs.Ast (HsDecl)
-import Uhs.Fusion (fuseLoops, treeRules)
+import Uhs.Fusion (fuseLoops, treeRules, rangeMap, rangeUse, listReducer)
 import Uhs.Index
 import Uhs.Kernel (kernelPlans)
 import Uhs.Type (TypeInfo(..), Scheme(..), Type(..), intFunctionArity)
-import Uhs.Worker (selectWorker, affineLoop, quadratic)
+import Uhs.Worker (selectWorker, selectExact, affineLoop, quadratic)
 
 -- All rule families share the same extractor. Cost is in relative units,
 -- with stable ties so a neutral expansion never displaces the input.
@@ -19,7 +19,7 @@ cheapest = foldl1 (\a@(Choice i _) b@(Choice j _) -> if j < i then b else a)
 
 -- Worker and fusion rules have different proof obligations. Keep both the
 -- original and extracted body available: inlining can hide a producer.
-selectEntry :: Names Scheme -> [HsDecl] -> CoreModule -> String -> [String] -> Expr -> Maybe LExpr
+selectEntry :: Names Scheme -> [HsDecl] -> CoreModule -> String -> [String] -> Expr -> Maybe Entry
 selectEntry types ds core@(CoreModule bs _) = select
   where
     plans = kernelPlans types ds
@@ -29,16 +29,21 @@ selectEntry types ds core@(CoreModule bs _) = select
     strip e = e
     select n args body =
       let original = maybe body id (findName n originals)
-          arity = maybe 0 intFunctionArity (findName n types)
+          sig = findName n types
+          arity = maybe 0 intFunctionArity sig
+          exact = Scheme [] (foldr (\_ -> TFun (TCon "Integer")) (TCon "Integer") args)
+          sameType (Scheme [] a) (Scheme [] b) = a == b
+          sameType _ _ = False
           -- Kernel plans describe individual source equations. Only the
           -- grouped Core match tells us whether that equation stands alone.
           single = case original of { Match _ [_] -> True; _ -> False }
           workers = [w | arity > 0,arity == length args,Just w <- [selectWorker n args body]]
           candidates = Choice 100 Nothing :
-            [Choice 8 (Just (LKernel kinds code)) | single, Just (kinds,code) <- [findName n plans]] ++
-            [Choice 6 (Just (LWorker w)) | w <- workers] ++
-            [Choice 1 (Just e) | arity == 2,w <- workers,Just e <- [affineLoop w]] ++
-            [Choice 3 (Just e) | arity == 1,Just e <- [fused original]]
+            [Choice 8 (Just (Replace (LKernel kinds code))) | single, Just (kinds,code) <- [findName n plans]] ++
+            [Choice 6 (Just (Replace (LWorker w))) | w <- workers] ++
+            [Choice 1 (Just (Replace e)) | arity == 2,w <- workers,Just e <- [affineLoop w]] ++
+            [Choice 3 (Just (Replace e)) | arity == 1,Just e <- [fused original]] ++
+            [Choice 12 (Just (Checked w)) | Just s <- [sig],sameType s exact,Just w <- [selectExact n args body]]
       in case cheapest candidates of { Choice _ result -> result }
 
 -- Interned nodes are atoms or applications of two equivalence classes.
@@ -71,7 +76,7 @@ price (Apply f x) = Choice (cost f + cost x + charge (extract f)) (App (extract 
   where
     -- Price indirect calls, list construction and partial applications above
     -- register arithmetic. An application spine pays the call charge once.
-    charge (Var op) | take 6 op == "\0fold:" || op == "\0polyRange" = 1
+    charge (Var op) | take 6 op == "\0fold:" || op `elem` ["\0polyRange","\0periodicSum"] = 1
                     | op `elem` ["+","-","*","==","/=","<",">","<=",">=","&&","||"] = 1
                     | op `elem` ["map","foldr","enumFromTo","length"] = 30
                     | otherwise = 12
@@ -89,6 +94,8 @@ leaf e g@(Graph i table) = case e of
       Nothing -> (cls,Graph (i+1) ((key,cls):table))
 
 type Template = ([String],Expr)
+
+data Fact = TreeCall String Expr Expr | RangeView (Expr,Expr,String)
 
 -- Restrict substitution to small binder-free bodies. Parameter references
 -- are unique after renaming; no capture or fresh-name supply is needed.
@@ -108,8 +115,8 @@ template (Bind name rhs) = collect [] rhs
     cost (App f x) = let n = cost f in if n > 9 then n else n + cost x
     cost _ = 10
 
-optimizeModule :: TypeInfo -> [HsDecl] -> CoreModule -> Either String LModule
-optimizeModule (TypeInfo env) ds core@(CoreModule binds cons) = do
+optimizeModule :: [(String,String)] -> TypeInfo -> [HsDecl] -> CoreModule -> Either String LModule
+optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
   converted <- closureConvertWith (selectEntry extended ds core) (CoreModule (map binding (extras ++ binds)) cons)
   pure (guardedFusion pairs converted)
   where
@@ -119,15 +126,30 @@ optimizeModule (TypeInfo env) ds core@(CoreModule binds cons) = do
     int = TCon "Int"
     extended = foldr (\(Bind n _) -> insertName (n,Scheme [] (TFun int (TFun int int)))) types extras
     templates = indexNames (concatMap template binds)
+    reducers = indexNames [(n,step) | b <- binds,(n,step) <- listReducer b,
+      Just (Scheme [] (TFun (TList (TCon "Int")) (TFun (TCon "Int") (TCon "Int")))) <- [findName n types]]
     -- Use the same demand and type proof as the ordinary worker. The
     -- range endpoints may be arbitrary expressions, evaluated exactly once.
-    polynomials = indexNames [(n,abc) | Bind n (Lam arg body) <- binds,
+    unary = indexNames [(n,worker) | Bind n (Lam arg body) <- binds,
       Just sig <- [findName n types],intFunctionArity sig == 1,
-      Just worker <- [selectWorker n [arg] body],Just abc <- [quadratic worker]]
-    sums (Var f) a b = case findName f polynomials of
+      Just worker <- [selectWorker n [arg] body]]
+    sums (Var f) a b = case findName f unary >>= quadratic of
       Just (p,q,r) -> [foldl App (call "\0polyRange" a b) (map (Lit . LInt) [p,q,r])]
       _ -> []
+    sums f@(Lam x body) a b = case period x body of
+      Just d | d > 0 -> [call4 "\0periodicSum" f (Lit (LInt d)) a b]
+      _ -> []
     sums _ _ _ = []
+    call4 op f d a b = App (App (call op f d) a) b
+    -- A pure function of a periodic input has the same period. Do not
+    -- infer a period through wrapped arithmetic *before* the modulo.
+    period _ (Lit (LInt _)) = Just 0
+    period x (App (App (Var "mod") (Var y)) (Lit (LInt d))) | x == y && d > 0 = Just d
+    period x (App (Var f) a) | Just _ <- findName f unary = period x a
+    period x (App (App (Var op) a) b) | op `elem` ["+","-","*"] = case (period x a,period x b) of
+      (Just p,Just q) | p == q || p == 0 || q == 0 -> Just (max p q)
+      _ -> Nothing
+    period _ _ = Nothing
     binding (Bind n e) = Bind n (opt [] e)
     clause env (Clause ps r) = Clause ps (case r of
       Body e -> Body (opt env e)
@@ -136,11 +158,21 @@ optimizeModule (TypeInfo env) ds core@(CoreModule binds cons) = do
     opt env e = case e of
       App _ _ -> extract (fst (build env 3 e (Graph 1 [])))
       Lam n body -> Lam n (opt env body)
+      Let bs body | null (drop 8 bs), Just smaller <- contract bs body -> opt env smaller
       Let bs body ->
-        let facts = [(n,(p,x,y)) | Bind n (App (App (Var p) x) y) <- bs,atom x,atom y,
+        let facts = [(n,TreeCall p x y) | Bind n (App (App (Var p) x) y) <- bs,atom x,atom y,
                      any (\(producer,_,_) -> p == producer) pairs]
-            scope = facts ++ env
-        in Let [Bind n (opt scope rhs) | Bind n rhs <- bs] (opt scope body)
+            -- Share lazy endpoints even when a list has several consumers.
+            -- A use which cannot be fused still gets the original spine.
+            ranges = [(n,a,b,code) | Bind n rhs <- bs,Just (a,b,code) <- [rangeMap rhs]]
+            lower n = "\0lo:" ++ n
+            upper n = "\0hi:" ++ n
+            spans = [(n,RangeView (Var (lower n),Var (upper n),code)) | (n,_,_,code) <- ranges]
+            bounds = concat [[Bind (lower n) a,Bind (upper n) b] | (n,a,b,_) <- ranges]
+            share n (App m _) | n `elem` map fst spans = App m (call "enumFromTo" (Var (lower n)) (Var (upper n)))
+            share _ rhs = rhs
+            scope = spans ++ facts ++ env
+        in Let [Bind n (opt scope (share n rhs)) | Bind n rhs <- bounds ++ bs] (opt scope body)
       Match [p] [Clause [PCon "True" []] (Body yes),Clause [PCon "False" []] (Body no)] ->
         case opt env p of
           Var "True" -> opt env yes
@@ -179,15 +211,29 @@ optimizeModule (TypeInfo env) ds core@(CoreModule binds cons) = do
       let (c,g1) = build env fuel e g
           (cs,g2) = alternatives env fuel es g1
       in (c:cs,g2)
+    fuse env (App (Var f) xs) seed =
+      [rangeUse view skip step [seed] | Just step <- [findName f reducers],(view,skip) <- range env xs]
+    fuse env (Var fold) arg | fold == "head" || lookup fold prelude == Just "last" =
+      [rangeUse view skip (if fold == "head" then "head" else "last") [] | (view,skip) <- range env arg]
     fuse env (Var fold) arg = case arg of
       App (App (Var p) x) y -> match p x y
       Var n -> case lookup n env of
-        Just (p,x,y) -> match p x y
+        Just (TreeCall p x y) -> match p x y
         _ -> []
       _ -> []
       where match p x y = [call name x y | (a,b,Bind name _) <- pairs,a == p,b == fold]
     fuse _ _ _ = []
+    range env (Var n) = [(view,0) | Just (RangeView view) <- [lookup n env]]
+    range env (App (App (Var dropFn) (Lit (LInt k))) (Var n)) | lookup dropFn prelude == Just "drop" =
+      [(view,max 0 k) | Just (RangeView view) <- [lookup n env]]
+    range _ e = [(view,0) | Just view <- [rangeMap e]]
+    consumer (Var "length") (App (Var "reverse") xs) = [App (Var "length") xs]
     consumer (Var "length") (App (App (Var "map") _) xs) = [App (Var "length") xs]
+    consumer (Var "length") (App (App (Var "filter") p) xs) = [call "\0countIf" p xs]
+    consumer (Var "length") (App (App (Var "concatMap") f) xs) = [call "\0flatLength" f xs]
+    consumer (App (Var "\0countIf") p) (App (App (Var "concatMap") f) xs) = [App (call "\0flatCount" p f) xs]
+    consumer (Var f) (App (App (Var g) n) xs)
+      | lookup f prelude == Just "last" && lookup g prelude == Just "take" = [call "\0lastTake" n xs]
     consumer (Var "length") (App (App (Var "enumFromTo") a) b) = [call "\0rangeLength" a b]
     consumer (Var "length") (Var "[]") = [Lit (LInt 0)]
     consumer (Var "null") (Var "[]") = [Var "True"]
@@ -231,6 +277,26 @@ optimizeModule (TypeInfo env) ds core@(CoreModule binds cons) = do
     replace env (Var n) = maybe (Var n) id (lookup n env)
     replace env (App f x) = App (replace env f) (replace env x)
     replace _ e = e
+
+-- Open a single-use list producer to its consumer without duplicating it.
+-- Never substitute under a binder or across a recursive dependency.
+contract :: [Bind] -> Expr -> Maybe Expr
+contract bs body = case [(n,rhs) | Bind n rhs@(App _ _) <- bs,producer rhs,
+    uses n body == 1,not (any (\(Bind _ e) -> n `elem` freeVarsExpr e) bs)] of
+  (n,rhs):_ ->
+    let subst (App f x) = App (subst f) (subst x)
+        subst (Var v) | n == v = rhs
+        subst e = e
+        remaining = [b | b@(Bind v _) <- bs,v /= n]
+    in Just (if null remaining then subst body else Let remaining (subst body))
+  [] -> Nothing
+  where
+    producer (App f _) = producer f
+    producer (Var f) = f `elem` ["map","filter","concatMap","reverse","enumFromTo","++"]
+    producer _ = False
+    uses n (Var v) = if n == v then 1 else 0
+    uses n (App f a) = uses n f + uses n a
+    uses n e = if n `elem` freeVarsExpr e then 2 else 0
 
 -- A producer can escape into a container and reach the fold much later.
 -- Only use the equality if the actual runtime thunk is the exact application

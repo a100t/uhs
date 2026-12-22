@@ -376,6 +376,7 @@ linkUnit (Linked freshId0 (S next sub kinds aliases _ _) env interfaces groups _
         [] -> []
       values = [Export 'v' n v (memberOf local n) (selector n) | (n,v) <- own, take 1 n /= "\0"]
       methods = [Export 'd' n v "" [] | (n,v) <- own, take 6 n == "\0dict:"] ++
+                [Export 'd' ("\0base:" ++ n) v "" [] | m == "Uhs.Base",(n,v) <- own,n `elem` ["sum","product"]] ++
                 [Export 'd' "\0bigLiteral" v "" [] | m == "Uhs.Read",("bigLiteral",v) <- own] ++
                 [Export 'd' (dictionaryKey method (inModule m typ)) v "" [] |
                    (modname,typ) <- [("Control.Monad.Reader","ReaderT"),("Control.Monad.State","State"),

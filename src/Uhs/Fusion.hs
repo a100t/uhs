@@ -1,7 +1,7 @@
 -- Specialize closed scalar loops before closure conversion. Only expressions
 -- proven total on machine integers are admitted inside the loop. The outer
 -- argument must be demanded even on the first (possibly empty) iteration.
-module Uhs.Fusion (fuseLoops, treeRules) where
+module Uhs.Fusion (fuseLoops, treeRules, rangeMap, listReducer, rangeUse) where
 
 import Uhs.Core
 import Uhs.Index
@@ -21,28 +21,58 @@ equations = peel []
 locals :: [Bind] -> Env
 locals bs = [(n,e) | Bind n e <- bs]
 
--- Catamorphism after an unfold: fold (leaf x) = x; fold (branch l r) =
--- fold l `op` fold r. Distribute the consumer through both producer rows.
--- The recursive result is ordinary Core, subject to the normal worker
--- demand check. Other clients can still observe the original tree.
+-- Derive a fold algebra from all constructor equations. Distribute it
+-- through the producer's cases. The result is ordinary Core, subject to
+-- the usual worker demand check. Other clients still see the original tree.
 treeRules :: Names Scheme -> CoreModule -> [(String,String,Bind)]
 treeRules sigs (CoreModule bs cons) =
-  [(build,fold,Bind name (Lam a (Lam b (Match [Var a,Var b]
-     [Clause ps (Body base),Clause qs (Body (App (App (Var op) (recur name l x)) (recur name r y)))])))) |
+  [(build,fold,Bind name (Lam a (Lam b (Match [Var a,Var b] rows)))) |
     Bind fold f <- bs,
-    [Clause [PCon leaf [PVar v]] (Body (Var w)),Clause [PCon branch [PVar p,PVar q]]
-      (Body (App (App (Var op) (App (Var g) (Var u))) (App (Var h) (Var t))))] <- [equations f],
-    v == w,g == fold,h == fold,p == u,q == t,op `elem` ["+","*","-"],lazy leaf,lazy branch,
+    clauses@(_:_:_) <- [equations f],Right algebra <- [mapM (reducer fold) clauses],
     Just (Scheme [] (TFun ty (TCon "Int"))) <- [findName fold sigs],
     Bind build fun@(Lam a (Lam b _)) <- bs,
     Just (Scheme [] (TFun (TCon "Int") (TFun (TCon "Int") result))) <- [findName build sigs],ty == result,
-    [Clause ps (Body (App (Var c) base)),Clause qs (Body (App (App (Var d)
-       (App (App (Var k) l) x)) (App (App (Var j) r) y)))] <- [equations fun],
-    c == leaf,d == branch,k == build,j == build,
-    name <- ["\0fold:" ++ fold ++ ":" ++ build]]
+    name <- ["\0fold:" ++ fold ++ ":" ++ build],producer@(_:_) <- [equations fun],
+    Right rows <- [mapM (rewrite build name algebra []) producer]]
   where
-    recur name i z = App (App (Var name) i) z
+    reducer _ (Clause [PCon c [PVar x]] (Body (Var y))) | x == y = Right (c,"")
+    reducer f (Clause [PCon c [PVar x,PVar y]] (Body rhs)) = case strictResult rhs of
+      App (App (Var op) (App (Var g) (Var u))) (App (Var h) (Var v))
+        | f == g && f == h && x == u && y == v && lazy c && op `elem` ["+","-","*"] -> Right (c,op)
+      _ -> Left ()
+    reducer _ _ = Left ()
+    rewrite f name algebra env (Clause ps (Body rhs)) = do
+      body <- distribute env rhs
+      pure (Clause ps (Body body))
+      where
+        distribute scope (Match tests rows) = fmap (Match tests) (mapM (rewrite f name algebra scope) rows)
+        distribute scope (Let defs body) = do
+          -- Keep the original lazy bindings if any test or field needs
+          -- them. Drop dead producers only after all paths are rewritten.
+          out <- distribute (locals defs ++ scope) body
+          let names = map fst (locals defs)
+          pure (if any (\n -> n `elem` freeVarsExpr out) names then Let defs out else out)
+        distribute _ (App (Var c) value) | lookup c algebra == Just "" = Right value
+        distribute scope (App (App (Var c) l) r) = case lookup c algebra of
+          Just op | op /= "" -> do
+            x <- child scope l
+            y <- child scope r
+            pure (App (App (Var op) x) y)
+          _ -> Left ()
+        distribute _ _ = Left ()
+        child scope (Var v) = maybe (Left ()) recur (lookup v scope)
+        child _ e = recur e
+        recur (App (App (Var g) a) b) | f == g = Right (App (App (Var name) a) b)
+        recur _ = Left ()
+    rewrite _ _ _ _ _ = Left ()
     lazy n = or [all (==0) mask | ConInfo k _ _ mask <- cons,n == k]
+    -- A sequencing chain can be removed here only if the final strict
+    -- operation consumes each result once, in the same order.
+    strictResult (Let bs (App (App (Var "seq") (Var a)) (App (App (Var "seq") (Var b))
+        (App (App (Var op) (Var x)) (Var y))))) | a == x && b == y && a /= b && length bs == 2 =
+      App (App (Var op) (get a)) (get b)
+      where get n = maybe (Var n) id (lookup n (locals bs))
+    strictResult e = e
 
 -- Recognize the algebra, not a particular library function. The update
 -- must be shared, forced, and used as the next accumulator in that order.
@@ -93,7 +123,9 @@ scalar vars defs e = go 32 defs e []
           in if length ns == length ps && length args >= length ns
              then go (d-1) (zip ns args ++ env) body (drop (length ns) args)
              else Left ()
-        _ -> Left ()
+        _ -> case (expr,args) of
+          (Lam n body,x:xs) -> go (d-1) ((n,x):env) body xs
+          _ -> Left ()
       _ -> Left ()
       where
         next x = do
@@ -102,6 +134,100 @@ scalar vars defs e = go 32 defs e []
 
 finish :: String -> String
 finish x = "t[0] = uhs_mk_int(rt,uhs_bits_to_i64(" ++ x ++ ")); break;\n"
+
+-- Multiple consumers can share the two delayed endpoints instead of the
+-- entire spine. Only open maps built from total, strict Int operations.
+-- In particular a constant map doesn't establish that the input is Int.
+strictInt :: [String] -> Expr -> Maybe [String]
+strictInt names (Var n) | n `elem` names = Just [n]
+strictInt _ (Lit (LInt _)) = Just []
+strictInt ns (App (App (Var "mod") a) (Lit (LInt d))) | d > 0 = strictInt ns a
+strictInt ns (App (App (Var op) a) b) | op `elem` ["+","-","*"] = do
+  x <- strictInt ns a
+  y <- strictInt ns b
+  pure (x ++ y)
+strictInt _ _ = Nothing
+
+rangeMap :: Expr -> Maybe (Expr,Expr,String)
+rangeMap (App (App (Var "map") f) (App (App (Var "enumFromTo") lo) hi)) = case f of
+  Lam n (Match [Var m] [Clause [PVar x] (Body e)]) | n == m -> check x e
+  Lam n e -> check n e
+  _ -> Nothing
+  where
+    check x e@(App _ _) = case (strictInt [x] e,scalar [(x,"i")] [] e) of
+      (Just (_:_),Right code) | null (drop 256 code) -> Just (lo,hi,code)
+      _ -> Nothing
+    check _ _ = Nothing
+rangeMap _ = Nothing
+
+listReducer :: Bind -> [(String,String)]
+listReducer (Bind f fun) = case equations fun of
+  [Clause [PCon "[]" [],PVar z] (Body (Var r)),Clause [PCon ":" [PVar h,PVar t],PVar a]
+    (Body (Let [Bind k rhs] (App (App (Var "seq") (Var v)) (App (App (Var g) (Var xs)) (Var u)))))]
+      | z == r && k == v && k == u && f == g && xs == t ->
+          case (strictInt [a,h] rhs,scalar [(a,"acc"),(h,"item")] [] rhs) of
+            (Just ns,Right code) | a `elem` ns && h `elem` ns && null (drop 512 code) -> [(f,code)]
+            _ -> []
+  _ -> []
+
+-- First two slots are forced only on demand. The subtraction is unsigned
+-- and done after comparing signed bounds, including the 2^64-element case.
+rangeUse :: (Expr,Expr,String) -> Int -> String -> [Expr] -> Expr
+rangeUse (lo,hi,mapper) skip op args = RunKernel (lo:hi:args) code
+  where
+    start = "uint64_t i=v0,skip=" ++ show skip ++ ";\n"
+    empty = "uhs_bits_to_i64(i)>uhs_bits_to_i64(v1) || v1-i<skip"
+    code = case args of
+      [] -> start ++ "if (" ++ empty ++ ") uhs_die(\"" ++ op ++ ": empty list\");\n"
+            ++ (if op == "head" then "i+=skip;\n" else "i=v1;\n") ++ finish mapper
+      _ -> start ++ "uint64_t acc=v2;\nif (!(" ++ empty ++ ")) { i+=skip; for (;;) {\n"
+            ++ "uint64_t item=" ++ mapper ++ "; acc=" ++ op ++ "; if (i==v1) break; ++i;\n}}\n" ++ finish "acc"
+
+-- Compile a pipeline to one scalar loop. Accumulate the stages backwards
+-- from the consumer, then feed each element through them in source order.
+-- A filter skips later stages, not the final range bound check.
+data Stage = MapStep Expr | FilterStep Expr
+
+stream :: String -> Env -> Expr -> Code
+stream arg env expression = case expression of
+  App (App (App (Var "foldr") (Var op)) seed) xs | op == "+" || op == "*" -> do
+    initial <- scalar [] [] seed
+    collect op initial [] xs
+  App (Var "length") xs -> collect "count" "0" [] xs
+  _ -> Left ()
+  where
+    collect op init stages (App (App (Var "map") f) xs) = collect op init (MapStep f:stages) xs
+    collect op init stages (App (App (Var "filter") f) xs) = collect op init (FilterStep f:stages) xs
+    collect op init stages (App (App (Var "enumFromTo") a) b) | bound a || bound b = do
+      lo <- scalar vars env a
+      hi <- scalar vars env b
+      step <- pipeline op stages 0
+      pure ("uint64_t i=" ++ lo ++ ",end=" ++ hi ++ ",acc=" ++ init ++ ";\n"
+        ++ "if (uhs_bits_to_i64(i)<=uhs_bits_to_i64(end)) for (;;) {\nuint64_t item0=i;\n"
+        ++ step ++ "if (i==end) break; ++i;\n}\n" ++ finish "acc")
+    collect _ _ _ _ = Left ()
+    vars = [(arg,"v0")]
+    bound (Var n) = n == arg
+    bound _ = False
+    item i = "item" ++ show i
+    pipeline :: String -> [Stage] -> Int -> Code
+    pipeline "count" [] _ = Right "++acc;\n"
+    pipeline op [] i = Right ("acc " ++ op ++ "= " ++ item i ++ ";\n")
+    pipeline op (MapStep f:rest) i = do
+      x <- scalar (("\0input",item i):vars) env (App f (Var "\0input"))
+      tail <- pipeline op rest (i+1)
+      pure ("uint64_t " ++ item (i+1) ++ "=" ++ x ++ ";\n" ++ tail)
+    pipeline op (FilterStep f:rest) i = do
+      p <- predicate i f
+      tail <- pipeline op rest i
+      pure ("if (" ++ p ++ ") {\n" ++ tail ++ "}\n")
+    predicate i (Lam n (Match [Var v] [Clause [PVar p] (Body e)])) | n == v = predicate i (Lam p e)
+    predicate i (Lam n (App (App (Var cmp) a) b)) | cmp `elem` ["==","/=","<","<=",">",">="] = do
+      let term = scalar ((n,item i):vars) env
+      x <- term a
+      y <- term b
+      pure ("uhs_bits_to_i64(" ++ x ++ ")" ++ (if cmp == "/=" then "!=" else cmp) ++ "uhs_bits_to_i64(" ++ y ++ ")")
+    predicate _ _ = Left ()
 
 fuseLoops :: CoreModule -> Expr -> Maybe LExpr
 fuseLoops (CoreModule binds _) = select
@@ -128,7 +254,7 @@ fuseLoops (CoreModule binds _) = select
       App (App (Var f) x) y -> case lookup f defs of
         Just loop -> localLoop input defs f x y (equations loop)
         _ -> Left ()
-      _ -> Left ()
+      _ -> stream input defs expr
 
 -- Count a prefix search without materializing its list of successful
 -- paths. A generator extends a smaller path with each element of an Int
@@ -140,14 +266,12 @@ prefixCount input defs generator = case lookup generator defs of
     [Clause [PLit (LInt 0)] (Body (App (App (Var ":") (Var "[]")) (Var "[]"))),
      Clause [PVar k] (Body more)] -> do
       (xs,source,inner) <- generatorStep more
-      (x,range,guarded) <- generatorStep inner
-      case (source,range,guarded) of
+      case (source,inner) of
         (App (Var rec) (App (App (Var "-") (Var n)) (Lit (LInt 1))),
-         App (App (Var "enumFromTo") lo) (Var hi),
-         Match [App (App (App (Var test) (Var a)) (Var b)) z]
-           [Clause [PCon "True" []] (Body (App (App (Var ":") (App (App (Var ":") (Var h)) (Var t))) (Var "[]"))),
-            Clause [PCon "False" []] (Body (Var "[]"))])
-          | rec == generator && n == k && hi == input && [a,b,h,t] == [x,xs,x,xs] -> do
+         App (App (Var "map") (Lam x (App (App (Var ":") (Var h)) (Var t))))
+          (App (App (Var "filter") (Lam p (App (App (App (Var test) (Var a)) (Var b)) z)))
+           (App (App (Var "enumFromTo") lo) (Var hi))))
+          | rec == generator && n == k && hi == input && [a,b,h,t] == [p,xs,x,xs] -> do
             first <- scalar [] [] lo
             initial <- scalar [] [] z
             condition <- scanPredicate defs test
