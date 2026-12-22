@@ -1,0 +1,340 @@
+/* Direct-C eval/apply/builtin tests.  Generated labels in real programs start
+   at 1000; these hand-written entries model that interface. */
+#include "../rt/uhs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static UhsInfo i_sum3 = { 1000, TAG_FUN, 0, 3, "test-sum3" };
+static W f_sum3[1] = { (W)&i_sum3 };
+static UhsInfo i_thunk = { 1001, TAG_THUNK, 0, 0, "test-thunk" };
+static UhsInfo i_even = { 1002, TAG_FUN, 0, 1, "test-even" };
+static W f_even[1] = { (W)&i_even };
+static UhsInfo i_return_succ = { 1003, TAG_FUN, 0, 1, "test-return-succ" };
+static W f_return_succ[1] = { (W)&i_return_succ };
+static UhsInfo i_gc_thunk = { 1004, TAG_THUNK, 0, 0, "test-gc-thunk" };
+static UhsInfo i_pair = { 0, 7, 2, 2, "test-pair" };
+static UhsInfo i_false = { 0, 4, 0, 0, "False" };
+static UhsInfo i_true = { 0, 5, 0, 0, "True" };
+static W false_node[1] = { (W)&i_false };
+static W true_node[1] = { (W)&i_true };
+
+static int thunk_entries;
+
+void uhs_scan_frames(UhsRT *rt, void (*visit)(W *)) {
+  (void)rt;
+  (void)visit;
+}
+
+W uhs_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
+  (void)node;
+  switch (label) {
+    case 1000:
+      if (argc != 3) uhs_die("sum3 arity");
+      return UHS_MKINT(UHS_INTVAL(argv[0]) + UHS_INTVAL(argv[1]) +
+                       UHS_INTVAL(argv[2]));
+    case 1001:
+      thunk_entries++;
+      return UHS_MKINT(42);
+    case 1002:
+      if (argc != 1) uhs_die("even arity");
+      return (UHS_INTVAL(argv[0]) % 2) == 0 ? (W)true_node : (W)false_node;
+    case 1003:
+      if (argc != 1) uhs_die("return-succ arity");
+      return uhs_apply(rt, uhs_builtin("return"),
+                       UHS_MKINT(UHS_INTVAL(argv[0]) + 1));
+    case 1004:
+      uhs_gc(rt);
+      return UHS_MKINT(42);
+    default:
+      uhs_die("bad generated label");
+      return 0;
+  }
+}
+
+static void check(int condition, const char *message) {
+  if (!condition) {
+    fprintf(stderr, "runtime_direct_test: %s\n", message);
+    exit(1);
+  }
+}
+
+static intptr_t as_int(UhsRT *rt, W value) {
+  value = uhs_eval(rt, value);
+  check(UHS_ISIMM(value) && (value & 3) == 1, "expected Int result");
+  return UHS_INTVAL(value);
+}
+
+static W apply1(UhsRT *rt, W fn, W x) {
+  return uhs_apply(rt, fn, x);
+}
+
+static W apply2(UhsRT *rt, W fn, W x, W y) {
+  W partial, result;
+  UhsRoot rf, rx, ry, rp;
+  rf.slot = &fn; rf.next = rt->roots; rt->roots = &rf;
+  rx.slot = &x; rx.next = rt->roots; rt->roots = &rx;
+  ry.slot = &y; ry.next = rt->roots; rt->roots = &ry;
+  partial = uhs_apply(rt, fn, x);
+  rp.slot = &partial; rp.next = rt->roots; rt->roots = &rp;
+  result = uhs_apply(rt, partial, y);
+  rt->roots = rp.next;
+  rt->roots = ry.next;
+  rt->roots = rx.next;
+  rt->roots = rf.next;
+  return result;
+}
+
+static W apply3(UhsRT *rt, W fn, W x, W y, W z) {
+  W partial, result;
+  UhsRoot rf, rx, ry, rz, rp;
+  rf.slot = &fn; rf.next = rt->roots; rt->roots = &rf;
+  rx.slot = &x; rx.next = rt->roots; rt->roots = &rx;
+  ry.slot = &y; ry.next = rt->roots; rt->roots = &ry;
+  rz.slot = &z; rz.next = rt->roots; rt->roots = &rz;
+  partial = apply2(rt, fn, x, y);
+  rp.slot = &partial; rp.next = rt->roots; rt->roots = &rp;
+  result = uhs_apply(rt, partial, z);
+  rt->roots = rp.next;
+  rt->roots = rz.next;
+  rt->roots = ry.next;
+  rt->roots = rx.next;
+  rt->roots = rf.next;
+  return result;
+}
+
+static W list_head(UhsRT *rt, W list) {
+  return apply1(rt, uhs_builtin("head"), list);
+}
+
+static W list_tail(UhsRT *rt, W list) {
+  return apply1(rt, uhs_builtin("tail"), list);
+}
+
+static int bool_value(UhsRT *rt, W value) {
+  UhsInfo *info;
+  value = uhs_eval(rt, value);
+  check(value != 0 && UHS_ISPTR(value), "Bool is a pointer");
+  info = *(UhsInfo **)value;
+  check(info->tag == 4 || info->tag == 5, "expected Bool result");
+  return info->tag == 5;
+}
+
+static void check_string(UhsRT *rt, W value, const char *expected) {
+  W other;
+  UhsRoot rv, ro;
+  int equal;
+  rv.slot = &value;
+  rv.next = rt->roots;
+  rt->roots = &rv;
+  other = uhs_mk_string(rt, expected);
+  ro.slot = &other;
+  ro.next = rt->roots;
+  rt->roots = &ro;
+  equal = bool_value(rt, apply2(rt, uhs_builtin("=="), value, other));
+  rt->roots = rv.next;
+  check(equal, expected);
+}
+
+int main(int argc, char **argv) {
+  UhsRT rt_storage;
+  UhsRT *rt = &rt_storage;
+  W pap, value, list, mapped, action, bound, thunk;
+  UhsRoot rv, rl, rm, ra, rb, rt_;
+  static const char *names[] = {
+    "+", "-", "*", "div", "mod", "quot", "rem", "/", "**", "^",
+    "==", "/=", "<", "<=", ">", ">=", "min", "max", "&&", "||", "not",
+    "negate", "id", "const", "flip", ".", "$", "seq", "++", "!!",
+    "head", "tail", "null", "length", "reverse", "concat", "map", "filter",
+    "concatMap", "foldr", "and", "or", "fst", "snd", "show", "error",
+    "undefined", "ord", "chr", "print", "putStr", "putStrLn", "putChar",
+    "getLine", "getChar", "return", ">>=", ">>", "fmap", "enumFrom",
+    "enumFromTo", "enumFromThen", "enumFromThenTo"
+  };
+  size_t i;
+  (void)argc;
+  (void)argv;
+  uhs_main(argc, argv, rt);
+
+  for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    check(uhs_builtin(names[i]) != 0, names[i]);
+  check(uhs_builtin("otherwise") == 0, "otherwise belongs to the emitter");
+  check(uhs_builtin("True") == 0, "constructors belong to the emitter");
+  check(uhs_builtin("unknown") == 0, "unknown builtin");
+
+  /* Generated saturation through PAP1 and PAP2, then overapplication via a
+     second apply (const id returns a function). */
+  pap = uhs_apply(rt, (W)f_sum3, UHS_MKINT(10));
+  check((*(UhsInfo **)pap)->tag == TAG_PAP, "FUN underapplication makes PAP");
+  check((*(UhsInfo **)pap)->size == 2 && (*(UhsInfo **)pap)->arity == 1,
+        "PAP1 layout");
+  pap = uhs_apply(rt, pap, UHS_MKINT(20));
+  check((*(UhsInfo **)pap)->size == 3 && (*(UhsInfo **)pap)->arity == 2,
+        "PAP2 layout");
+  check(as_int(rt, uhs_apply(rt, pap, UHS_MKINT(12))) == 42, "PAP saturation");
+  value = apply2(rt, uhs_builtin("const"), uhs_builtin("id"), UHS_MKINT(0));
+  check(as_int(rt, uhs_apply(rt, value, UHS_MKINT(9))) == 9, "repeated apply");
+
+  thunk = uhs_alloc(rt, 2);
+  ((W *)thunk)[0] = (W)&i_thunk;
+  ((W *)thunk)[1] = 0;
+  rt_.slot = &thunk;
+  rt_.next = rt->roots;
+  rt->roots = &rt_;
+  check(as_int(rt, thunk) == 42 && as_int(rt, thunk) == 42 && thunk_entries == 1,
+        "thunk evaluation and IND update");
+  check((*(UhsInfo **)thunk)->tag == TAG_IND, "updated thunk has IND info");
+  rt->roots = rt_.next;
+
+  /* A moving GC in the entry must leave room for the subsequent IND update. */
+  value = uhs_mk_double(rt, 3.5);
+  rv.slot = &value; rv.next = rt->roots; rt->roots = &rv;
+  thunk = uhs_alloc(rt, 2);
+  ((W *)thunk)[0] = (W)&i_gc_thunk;
+  ((W *)thunk)[1] = 0;
+  rt_.slot = &thunk; rt_.next = rt->roots; rt->roots = &rt_;
+  check(as_int(rt, thunk) == 42, "GC during generated thunk entry");
+  check(uhs_double_val(value) == 3.5, "IND update does not overwrite next node");
+  rt->roots = rv.next;
+
+  check(as_int(rt, apply2(rt, uhs_builtin("+"), UHS_MKINT(20), UHS_MKINT(22))) == 42,
+        "+");
+  check(as_int(rt, apply2(rt, uhs_builtin("div"), UHS_MKINT(-7), UHS_MKINT(2))) == -4,
+        "div floors");
+  check(as_int(rt, apply2(rt, uhs_builtin("mod"), UHS_MKINT(-7), UHS_MKINT(2))) == 1,
+        "mod follows divisor");
+  check(as_int(rt, apply2(rt, uhs_builtin("quot"), UHS_MKINT(-7), UHS_MKINT(2))) == -3,
+        "quot truncates");
+  check(as_int(rt, apply2(rt, uhs_builtin("rem"), UHS_MKINT(-7), UHS_MKINT(2))) == -1,
+        "rem truncates");
+  check(as_int(rt, apply2(rt, uhs_builtin("^"), UHS_MKINT(3), UHS_MKINT(4))) == 81,
+        "integer power");
+  {
+    W x = uhs_mk_double(rt, 9.0), y, d;
+    UhsRoot rx, ry;
+    rx.slot = &x; rx.next = rt->roots; rt->roots = &rx;
+    y = uhs_mk_double(rt, 0.5);
+    ry.slot = &y; ry.next = rt->roots; rt->roots = &ry;
+    d = apply2(rt, uhs_builtin("**"), x, y);
+    check(uhs_double_val(uhs_eval(rt, d)) > 2.999999999999 &&
+          uhs_double_val(uhs_eval(rt, d)) < 3.000000000001, "double power");
+    rt->roots = rx.next;
+  }
+
+  list = apply2(rt, uhs_builtin("enumFromTo"), UHS_MKINT(1), UHS_MKINT(5));
+  rl.slot = &list;
+  rl.next = rt->roots;
+  rt->roots = &rl;
+  check(as_int(rt, apply1(rt, uhs_builtin("length"), list)) == 5, "enumFromTo/length");
+  check(as_int(rt, list_head(rt, apply1(rt, uhs_builtin("reverse"), list))) == 5,
+        "reverse/head");
+  mapped = apply2(rt, uhs_builtin("map"), uhs_builtin("negate"), list);
+  rm.slot = &mapped;
+  rm.next = rt->roots;
+  rt->roots = &rm;
+  check(as_int(rt, list_head(rt, mapped)) == -1, "lazy map head");
+  check(as_int(rt, apply1(rt, uhs_builtin("length"), mapped)) == 5, "lazy map tail");
+  value = apply2(rt, uhs_builtin("filter"), (W)f_even, list);
+  rv.slot = &value;
+  rv.next = rt->roots;
+  rt->roots = &rv;
+  check(as_int(rt, apply1(rt, uhs_builtin("length"), value)) == 2, "filter");
+  check(as_int(rt, apply3(rt, uhs_builtin("foldr"), uhs_builtin("+"),
+                          UHS_MKINT(0), list)) == 15, "foldr");
+  check(as_int(rt, list_head(rt, list_tail(rt, value))) == 4, "filter tail");
+  check(as_int(rt, apply2(rt, uhs_builtin("!!"), list, UHS_MKINT(2))) == 3, "!!");
+  mapped = apply2(rt, uhs_builtin("++"), value, list);
+  check(as_int(rt, apply1(rt, uhs_builtin("length"), mapped)) == 7, "lazy ++");
+  mapped = uhs_mk_cons(rt, list, uhs_mk_nil(rt));
+  check(as_int(rt, apply1(rt, uhs_builtin("length"),
+                          apply1(rt, uhs_builtin("concat"), mapped))) == 5, "concat");
+  mapped = apply2(rt, uhs_builtin("map"), (W)f_even, list);
+  check(bool_value(rt, apply1(rt, uhs_builtin("or"), mapped)), "or");
+  check(!bool_value(rt, apply1(rt, uhs_builtin("and"), mapped)), "and");
+  mapped = apply2(rt, uhs_builtin("enumFromTo"), UHS_MKINT(1), UHS_MKINT(1));
+  {
+    W singleton = apply1(rt, uhs_builtin("const"), mapped);
+    UhsRoot rs;
+    rs.slot = &singleton; rs.next = rt->roots; rt->roots = &rs;
+    value = apply2(rt, uhs_builtin("concatMap"), singleton, list);
+    check(as_int(rt, apply1(rt, uhs_builtin("length"), value)) == 5, "concatMap");
+    rt->roots = rs.next;
+  }
+
+  check(as_int(rt, apply3(rt, uhs_builtin("flip"), uhs_builtin("-"),
+                          UHS_MKINT(2), UHS_MKINT(10))) == 8, "flip");
+  check(as_int(rt, apply3(rt, uhs_builtin("."), uhs_builtin("negate"),
+                          uhs_builtin("negate"), UHS_MKINT(5))) == 5, "composition");
+  check(as_int(rt, apply2(rt, uhs_builtin("$"), uhs_builtin("negate"),
+                          UHS_MKINT(5))) == -5, "$");
+  check(as_int(rt, apply2(rt, uhs_builtin("seq"), UHS_MKINT(1),
+                          UHS_MKINT(2))) == 2, "seq");
+  check(as_int(rt, apply2(rt, uhs_builtin("min"), UHS_MKINT(3),
+                          UHS_MKINT(4))) == 3, "min");
+  check(as_int(rt, apply2(rt, uhs_builtin("max"), UHS_MKINT(3),
+                          UHS_MKINT(4))) == 4, "max");
+  check(bool_value(rt, apply2(rt, uhs_builtin("<"), UHS_MKCHAR('a'),
+                              UHS_MKCHAR('b'))), "Char comparison");
+  check(as_int(rt, apply1(rt, uhs_builtin("ord"), UHS_MKCHAR('A'))) == 65, "ord");
+  check(UHS_CHARVAL(apply1(rt, uhs_builtin("chr"), UHS_MKINT(65))) == 'A', "chr");
+
+  {
+    W infinite = apply1(rt, uhs_builtin("enumFrom"), UHS_MKINT(7));
+    UhsRoot ri;
+    ri.slot = &infinite;
+    ri.next = rt->roots;
+    rt->roots = &ri;
+    check(as_int(rt, list_head(rt, infinite)) == 7, "enumFrom head");
+    infinite = list_tail(rt, infinite);
+    check(as_int(rt, list_head(rt, infinite)) == 7 + 1, "enumFrom lazy tail");
+    check(as_int(rt, apply3(rt, uhs_builtin("foldr"), uhs_builtin("const"),
+                            UHS_MKINT(0), infinite)) == 8, "lazy foldr");
+    rt->roots = ri.next;
+  }
+
+  check_string(rt, apply1(rt, uhs_builtin("show"), UHS_MKINT(-42)), "-42");
+  check_string(rt, apply1(rt, uhs_builtin("show"), UHS_MKCHAR('x')), "'x'");
+  check_string(rt, apply1(rt, uhs_builtin("show"), uhs_mk_string(rt, "hi")),
+               "\"hi\"");
+  check(bool_value(rt, apply2(rt, uhs_builtin("=="), uhs_mk_string(rt, "abc"),
+                              uhs_mk_string(rt, "abc"))), "structural String equality");
+
+  {
+    W pair = uhs_alloc(rt, 3);
+    ((W *)pair)[0] = (W)&i_pair;
+    ((W *)pair)[1] = UHS_MKINT(11);
+    ((W *)pair)[2] = UHS_MKINT(22);
+    check(as_int(rt, apply1(rt, uhs_builtin("fst"), pair)) == 11, "fst");
+    check(as_int(rt, apply1(rt, uhs_builtin("snd"), pair)) == 22, "snd");
+  }
+
+  /* Building an IO action is pure.  The visible output is produced only by
+     perform_io, and bind/fmap feed results back through generated closures. */
+  action = apply1(rt, uhs_builtin("putStr"), uhs_mk_string(rt, "delayed-io\n"));
+  ra.slot = &action;
+  ra.next = rt->roots;
+  rt->roots = &ra;
+  check((*(UhsInfo **)uhs_eval(rt, action))->tag == TAG_FUN, "IO is FUN arity 1");
+  check((*(UhsInfo **)uhs_eval(rt, action))->arity == 1, "IO world arity");
+  value = uhs_perform_io(rt, action);
+  check((*(UhsInfo **)value)->tag == 6, "putStr returns ()");
+  action = apply1(rt, uhs_builtin("return"), UHS_MKINT(20));
+  bound = apply2(rt, uhs_builtin(">>="), action, (W)f_return_succ);
+  rb.slot = &bound;
+  rb.next = rt->roots;
+  rt->roots = &rb;
+  check(as_int(rt, uhs_perform_io(rt, bound)) == 21, "IO return/bind");
+  action = apply1(rt, uhs_builtin("return"), UHS_MKINT(5));
+  action = apply2(rt, uhs_builtin("fmap"), uhs_builtin("negate"), action);
+  check(as_int(rt, uhs_perform_io(rt, action)) == -5, "IO fmap");
+
+  /* Force multiple collections while the top-level list is rooted. */
+  list = apply2(rt, uhs_builtin("enumFromTo"), UHS_MKINT(1), UHS_MKINT(20000));
+  check(as_int(rt, apply1(rt, uhs_builtin("length"), list)) == 20000, "GC stress");
+  uhs_gc(rt);
+  check(as_int(rt, list_head(rt, list)) == 1, "root survives explicit GC");
+
+  rt->roots = 0;
+  puts("runtime_direct_test: ok");
+  return 0;
+}

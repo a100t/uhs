@@ -1,0 +1,4 @@
+error[E0601]: missing `main`
+  --> test/errors/NoMain.hs
+   = note: no top-level main binding
+   = help: add an entry point, for example: main = putStrLn "Hello"

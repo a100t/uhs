@@ -1,0 +1,8 @@
+error[E0433]: unbound name
+  --> test/errors/Typo.hs:1:25
+  |
+ 1 | greet person = putStrLn preson
+  |                         ^^^^^^
+  |
+   = note: unbound name 'preson'
+   = help: did you mean `person`?

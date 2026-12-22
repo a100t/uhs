@@ -1,0 +1,293 @@
+-- A bounded equality graph per application region. No e-class spans a
+-- binder. Congruence uses child class IDs; a hash is never an equality test.
+module Uhs.EGraph (optimizeModule) where
+
+import Uhs.Core
+import Uhs.Ast (HsDecl)
+import Uhs.Fusion (fuseLoops, treeRules)
+import Uhs.Index
+import Uhs.Kernel (kernelPlans)
+import Uhs.Type (TypeInfo(..), Scheme(..), Type(..), intFunctionArity)
+import Uhs.Worker (selectWorker, affineLoop, quadratic)
+
+-- All rule families share the same extractor. Cost is in relative units,
+-- with stable ties so a neutral expansion never displaces the input.
+data Choice a = Choice Int a
+
+cheapest :: [Choice a] -> Choice a
+cheapest = foldl1 (\a@(Choice i _) b@(Choice j _) -> if j < i then b else a)
+
+-- Worker and fusion rules have different proof obligations. Keep both the
+-- original and extracted body available: inlining can hide a producer.
+selectEntry :: Names Scheme -> [HsDecl] -> CoreModule -> String -> [String] -> Expr -> Maybe LExpr
+selectEntry types ds core@(CoreModule bs _) = select
+  where
+    plans = kernelPlans types ds
+    fused = fuseLoops core
+    originals = indexNames [(n,strip e) | Bind n e <- bs]
+    strip (Lam _ e) = strip e
+    strip e = e
+    select n args body =
+      let original = maybe body id (findName n originals)
+          arity = maybe 0 intFunctionArity (findName n types)
+          -- Kernel plans describe individual source equations. Only the
+          -- grouped Core match tells us whether that equation stands alone.
+          single = case original of { Match _ [_] -> True; _ -> False }
+          workers = [w | arity > 0,arity == length args,Just w <- [selectWorker n args body]]
+          candidates = Choice 100 Nothing :
+            [Choice 8 (Just (LKernel kinds code)) | single, Just (kinds,code) <- [findName n plans]] ++
+            [Choice 6 (Just (LWorker w)) | w <- workers] ++
+            [Choice 1 (Just e) | arity == 2,w <- workers,Just e <- [affineLoop w]] ++
+            [Choice 3 (Just e) | arity == 1,Just e <- [fused original]]
+      in case cheapest candidates of { Choice _ result -> result }
+
+-- Interned nodes are atoms or applications of two equivalence classes.
+-- Bottom-up construction means a class is complete before a parent uses
+-- it. Keep the original form of a losing alternative: a consumer may
+-- still be able to eliminate it entirely (e.g. length after map).
+data ENode = Atom Expr | Apply EClass EClass | Alias EClass
+data EClass = Class Int [ENode] (Choice Expr)
+type Key = (String,Int,Int)
+data Graph = Graph Int [(Key,EClass)]
+
+ident :: EClass -> Int
+ident (Class i _ _) = i
+
+extract :: EClass -> Expr
+extract (Class _ _ (Choice _ e)) = e
+
+views :: EClass -> [Expr]
+views c@(Class _ nodes _) = extract c : case nodes of
+  [_] -> []
+  _ -> take 2 [x | node <- nodes,Choice n x <- [price node],n > cost c]
+
+cost :: EClass -> Int
+cost (Class _ _ (Choice n _)) = n
+
+price :: ENode -> Choice Expr
+price (Atom x) = Choice 1 x
+price (Alias (Class _ _ best)) = best
+price (Apply f x) = Choice (cost f + cost x + charge (extract f)) (App (extract f) (extract x))
+  where
+    -- Price indirect calls, list construction and partial applications above
+    -- register arithmetic. An application spine pays the call charge once.
+    charge (Var op) | take 6 op == "\0fold:" || op == "\0polyRange" = 1
+                    | op `elem` ["+","-","*","==","/=","<",">","<=",">=","&&","||"] = 1
+                    | op `elem` ["map","foldr","enumFromTo","length"] = 30
+                    | otherwise = 12
+    charge _ = 1
+
+leaf :: Expr -> Graph -> (EClass,Graph)
+leaf e g@(Graph i table) = case e of
+  Var n -> intern (n,0,0)
+  Lit (LInt k) -> intern ("",k,1)
+  _ -> (cls,Graph (i+1) table)
+  where
+    cls = Class i [Atom e] (price (Atom e))
+    intern key = case lookup key table of
+      Just c -> (c,g)
+      Nothing -> (cls,Graph (i+1) ((key,cls):table))
+
+type Template = ([String],Expr)
+
+-- Restrict substitution to small binder-free bodies. Parameter references
+-- are unique after renaming; no capture or fresh-name supply is needed.
+template :: Bind -> [(String,Template)]
+template (Bind name rhs) = collect [] rhs
+  where
+    collect args (Lam n e) = collect (n:args) e
+    collect args (Match xs [Clause ps (Body body)])
+      | not (null args) && length args == length ps && length ps == length xs &&
+        [n | Var n <- xs] == reverse args && length params == length ps &&
+        cost body <= 9 = [(name,(params,body))]
+      where params = [n | PVar n <- ps]
+    collect _ _ = []
+    cost (Var n) = if n == name then 10 else 1
+    cost (Lit (LInt _)) = 1
+    cost (Lit (LChar _)) = 1
+    cost (App f x) = let n = cost f in if n > 9 then n else n + cost x
+    cost _ = 10
+
+optimizeModule :: TypeInfo -> [HsDecl] -> CoreModule -> Either String LModule
+optimizeModule (TypeInfo env) ds core@(CoreModule binds cons) = do
+  converted <- closureConvertWith (selectEntry extended ds core) (CoreModule (map binding (extras ++ binds)) cons)
+  pure (guardedFusion pairs converted)
+  where
+    types = indexNames env
+    pairs = treeRules types core
+    extras = [b | (_,_,b) <- pairs]
+    int = TCon "Int"
+    extended = foldr (\(Bind n _) -> insertName (n,Scheme [] (TFun int (TFun int int)))) types extras
+    templates = indexNames (concatMap template binds)
+    -- Use the same demand and type proof as the ordinary worker. The
+    -- range endpoints may be arbitrary expressions, evaluated exactly once.
+    polynomials = indexNames [(n,abc) | Bind n (Lam arg body) <- binds,
+      Just sig <- [findName n types],intFunctionArity sig == 1,
+      Just worker <- [selectWorker n [arg] body],Just abc <- [quadratic worker]]
+    sums (Var f) a b = case findName f polynomials of
+      Just (p,q,r) -> [foldl App (call "\0polyRange" a b) (map (Lit . LInt) [p,q,r])]
+      _ -> []
+    sums _ _ _ = []
+    binding (Bind n e) = Bind n (opt [] e)
+    clause env (Clause ps r) = Clause ps (case r of
+      Body e -> Body (opt env e)
+      Trial e -> Trial (opt env e)
+      Guards gs -> Guards [(opt env g,opt env b) | (g,b) <- gs])
+    opt env e = case e of
+      App _ _ -> extract (fst (build env 3 e (Graph 1 [])))
+      Lam n body -> Lam n (opt env body)
+      Let bs body ->
+        let facts = [(n,(p,x,y)) | Bind n (App (App (Var p) x) y) <- bs,atom x,atom y,
+                     any (\(producer,_,_) -> p == producer) pairs]
+            scope = facts ++ env
+        in Let [Bind n (opt scope rhs) | Bind n rhs <- bs] (opt scope body)
+      Match [p] [Clause [PCon "True" []] (Body yes),Clause [PCon "False" []] (Body no)] ->
+        case opt env p of
+          Var "True" -> opt env yes
+          Var "False" -> opt env no
+          test -> Match [test] [Clause [PCon "True" []] (Body (opt env yes)),Clause [PCon "False" []] (Body (opt env no))]
+      Match xs cs -> Match (map (opt env) xs) (map (clause env) cs)
+      _ -> e
+    -- Limit both rewrite depth and the size of the local congruence table.
+    -- Large expressions continue in fresh regions, never dropping input.
+    build env fuel (App f x) g =
+      let (a,g1) = build env fuel f g
+          (b,g2) = build env fuel x g1
+      in join env fuel a b g2
+    build env _ e g = leaf (opt env e) g
+    join env fuel f x g@(Graph i table) =
+      let key = ("",ident f,negate (ident x))
+          original = Apply f x
+          a = extract f
+          b = extract x
+          -- Explore at most three views of one child, never their Cartesian
+          -- product. Non-decreasing expansions are always fuel limited.
+          extra = if fuel == 0 || i > 64 then [] else
+            inline a [b] ++ fuse env a b ++ concatMap (consumer a) (drop 1 (views x))
+          (alts,Graph j next) = alternatives env (max 0 (fuel-1)) (rules a b ++ extra) g
+          nodes = original : map Alias alts
+          best@(Choice score _) = cheapest (map price nodes)
+          label = case [ident c | c <- alts,cost c == score] of
+            h:_ -> h
+            [] -> j
+          cls = Class label nodes best
+      in case lookup key table of
+        Just c -> (c,g)
+        Nothing -> (cls,Graph (j+1) ((key,cls):take 47 next))
+    alternatives _ _ [] g = ([],g)
+    alternatives env fuel (e:es) g =
+      let (c,g1) = build env fuel e g
+          (cs,g2) = alternatives env fuel es g1
+      in (c:cs,g2)
+    fuse env (Var fold) arg = case arg of
+      App (App (Var p) x) y -> match p x y
+      Var n -> case lookup n env of
+        Just (p,x,y) -> match p x y
+        _ -> []
+      _ -> []
+      where match p x y = [call name x y | (a,b,Bind name _) <- pairs,a == p,b == fold]
+    fuse _ _ _ = []
+    consumer (Var "length") (App (App (Var "map") _) xs) = [App (Var "length") xs]
+    consumer (Var "length") (App (App (Var "enumFromTo") a) b) = [call "\0rangeLength" a b]
+    consumer (Var "length") (Var "[]") = [Lit (LInt 0)]
+    consumer (Var "null") (Var "[]") = [Var "True"]
+    consumer (Var "null") (App (App (Var ":") _) _) = [Var "False"]
+    consumer (Var "null") (App (App (Var "map") _) xs) = [App (Var "null") xs]
+    consumer (Var "head") (App (App (Var ":") h) _) = [h]
+    consumer (Var "tail") (App (App (Var ":") _) t) = [t]
+    consumer (Var "fst") (App (App (Var "(,)") a) _) = [a]
+    consumer (Var "snd") (App (App (Var "(,)") _) b) = [b]
+    consumer (App (Var "map") f) (App (App (Var "map") g) xs) = [call "map" (call "." f g) xs]
+    consumer (App (App (Var "foldr") (Var "+")) z) (App (App (Var "enumFromTo") a) b) =
+      [call "+" (call "\0sumRange" a b) z]
+    consumer (App (App (Var "foldr") (Var "+")) z)
+          (App (App (Var "map") f) (App (App (Var "enumFromTo") a) b)) =
+      [call "+" total z | total <- App (call "\0sumMapRange" f a) b : sums f a b]
+    consumer _ _ = []
+    rules (Var "id") x = [x]
+    rules (Var "not") (App (Var "not") x) = [x]
+    rules (App (Var "$") f) x = [App f x]
+    rules (App (App (Var ".") f) g) x = [App f (App g x)]
+    rules (App (App (Var "flip") f) y) x = [App (App f x) y]
+    rules f@(App (Var op) x) y = binary op x y ++ consumer f y
+    rules f x = consumer f x
+    -- Never duplicate a computation or move one underneath a lambda.
+    inline (App f a) xs = inline f (a:xs)
+    inline (Var n@('\0':_)) xs = case findName n templates of
+      Just (ps,body) | length ps == length xs && and (zipWith (safe body) ps xs) -> [replace (zip ps xs) body]
+      _ -> []
+    inline f@(Lam _ _) xs = case template (Bind "" f) of
+      [(_,(ps,body))] | length ps == length xs && and (zipWith (safe body) ps xs) -> [replace (zip ps xs) body]
+      _ -> []
+    inline _ _ = []
+    safe body n e = atom e || occurrences n body <= 1
+    occurrences n (Var v) = if n == v then 1 else 0
+    occurrences n (App f a) = occurrences n f + occurrences n a
+    occurrences _ _ = 0
+    atom (Var _) = True
+    atom (Lit (LInt _)) = True
+    atom (Lit (LChar _)) = True
+    atom _ = False
+    replace env (Var n) = maybe (Var n) id (lookup n env)
+    replace env (App f x) = App (replace env f) (replace env x)
+    replace _ e = e
+
+-- A producer can escape into a container and reach the fold much later.
+-- Only use the equality if the actual runtime thunk is the exact application
+-- we proved equivalent, with both arguments captured in order. An evaluated
+-- or unrelated tree must still go through the ordinary pattern match.
+guardedFusion :: [(String,String,Bind)] -> LModule -> LModule
+guardedFusion [] m = m
+guardedFusion pairs (LModule cs tops cons) = LModule (map attach cs) tops cons
+  where
+    calls = [(f,key) | LClosure key LThunk [a,b] [] (LApp (LApp (LVar f) (LVar x)) (LVar y)) <- cs,
+                       a == x,b == y]
+    attach cl@(LClosure n LFun [] [arg] body) =
+      case [(key,worker) | (p,q,Bind worker _) <- pairs,n == q,(f,key) <- calls,p == f] of
+        [] -> cl
+        guards -> LClosure n LFun [] [arg] (LDispatch guards body)
+    attach cl = cl
+
+call :: String -> Expr -> Expr -> Expr
+call op x y = App (App (Var op) x) y
+
+-- Only Int primitives have these names. In particular x*0, x-x and x==x
+-- may not discard bottom, and no arithmetic rule may reassociate floats.
+binary :: String -> Expr -> Expr -> [Expr]
+binary op x y = case (op,x,y) of
+  ("+",Lit (LInt 0),_) -> [y]
+  ("+",_,Lit (LInt 0)) -> [x]
+  ("-",_,Lit (LInt 0)) -> [x]
+  ("*",Lit (LInt 1),_) -> [y]
+  ("*",_,Lit (LInt 1)) -> [x]
+  ("&&",Var "True",_) -> [y]
+  ("&&",Var "False",_) -> [x]
+  ("&&",_,Var "True") -> [x]
+  ("||",Var "False",_) -> [y]
+  ("||",Var "True",_) -> [x]
+  ("||",_,Var "False") -> [x]
+  ("const",_,_) -> [x]
+  ("++",Var "[]",_) -> [y]
+  ("++",_,Var "[]") -> [x]
+  ("map",Var "id",_) -> [y]
+  ("mod",App (App (Var "mod") _) (Lit (LInt n)),Lit (LInt m)) | n == m && m > 0 -> [x]
+  (_,Lit (LInt a),Lit (LInt b)) -> case op of
+    "+" -> int (a+b)
+    "-" -> int (a-b)
+    "*" -> int (a*b)
+    "==" -> bool (a == b)
+    "/=" -> bool (a /= b)
+    "<" -> bool (a < b)
+    ">" -> bool (a > b)
+    "<=" -> bool (a <= b)
+    ">=" -> bool (a >= b)
+    _ -> []
+  (_,App (App (Var inner) a) (Lit (LInt c)),Lit (LInt b))
+    | inner == "*" && op == "*" -> [call "*" a (Lit (LInt (c*b)))]
+    | additive inner && additive op -> [call "+" a (Lit (LInt (signed inner c + signed op b)))]
+  _ -> []
+  where
+    int n = [Lit (LInt n)]
+    bool b = [Var (if b then "True" else "False")]
+    additive symbol = symbol == "+" || symbol == "-"
+    signed symbol n = if symbol == "-" then negate n else n

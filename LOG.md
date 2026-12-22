@@ -1,0 +1,584 @@
+# UHS — development log (for future maintainers/models)
+
+## Current build and verification
+
+Compile `build.c` with a C99 compiler. `./build` compiles `bootstrap/uhs.c`
+to `./uhs` (`./uhs.exe` on Windows). The default flags use a GCC-style
+command line. No Make, Python or Haskell installation is needed for this
+build or for bootstrapping the next seed.
+
+```sh
+cc -std=c99 build.c -o build
+./build
+./build smoke
+./uhs test/e2e/Hello.hs -o hello
+./uhs --emit-c test/e2e/Hello.hs -o hello.c
+./uhs --no-opt --emit-c test/e2e/Hello.hs -o reference.c
+```
+
+The driver uses `CC` (a compiler path), defaulting to `cc` or `gcc` on Windows.
+`--emit-c` produces standalone C (link with `-lm` on Unix). For repeated builds, run `./build runtime` once
+and set `UHS_RTS_OBJECT` to the path of `uhs-rt.o` for the executable driver.
+Alternatively `--emit-module` produces C to link with that object manually.
+Rebuild the object when `rt/uhs.h`, `rt/rt.c`, `rt/platform.h` or the Unicode tables change. `UHS_HOME` overrides
+the embedded runtime sources for development.
+
+### Maintaining the seed
+
+- `./build regen` starts from `bootstrap/uhs.c`. It compiles that file and
+  then builds up to three self-emitted C generations in `bin/`. Two successive
+  generations must match after CRLF normalization. `./build check` gates
+  publication with 26 executions (including standalone Hello, tiny-heap GC
+  and two optimization modes) and a diagnostic golden. `./build verify`
+  additionally requires that the published seed already matches. Run
+  `./build` after regeneration to rebuild the root executable.
+- `./build sources` generates `bin/generated/Uhs/Runtime.hs` from `rt/`
+  and the `lib/base/` manifest in `build.c`. UHS, GHC and MicroHs compile
+  `src/Main.hs` directly. For GHC use `-isrc -ibin/generated`. For an optional
+  independent MicroHs audit, `python bootstrap/stage0.py PATH_TO_MICROHS`
+  builds `bin/uhs0` after the C driver is built. The driver alone suffices
+  for upgrades. UHS searches the entry directory followed by `-iDIR` paths.
+  `-XCPP`, `-I`, `-imacros` and `-D` use the configured C preprocessor.
+  Use `--link FILE` for companion C sources or objects.
+
+### Optional differential checks
+
+- `python test/check.py ./uhs.exe --errors` runs diagnostic goldens. The optimized and `--no-opt`
+  execution suites compile the runtime once per mode with `UHS_DEBUG_GC`
+  and a 128-word starting heap. It needs Python and `mhs`; use `MHS_BASE` if
+  the reference interpreter needs an explicit base package. The tested Windows
+  command was `python test/check.py ./uhs.exe --stress-gc --split-runtime --base /haskell/MicroHs/generated/base.pkg` (repeat with `--no-opt`).
+- `python test/parity.py ./uhs.exe --matrix --ghc PATH_TO_GHC` runs the independent
+  differential suite. It tests both UHS modes against GHC -O2. Accepted
+  programs run with GCC -O0, -O2, and -O2 with a 128-word initial heap and
+  GC checks. Rejection tests require a diagnostic, not a crash. Error tests
+  check exception markers; successful runs compare raw output and files in
+  separate temporary directories. The default seed is 5589075. Reproduce a
+  generated batch with `python test/parity.py ./uhs.exe Generated9100
+  --seed 9100 --batches 1 --size 48 --matrix --ghc PATH_TO_GHC`. Sources and
+  mismatches are retained under `test/bin/parity/`.
+- `python test/hackage.py ./uhs.exe --ghc PATH_TO_GHC` runs application probes against **unmodified**
+  `composition-1.0.2.1`, `split-0.2.5`, `primes-0.2.1.0` and `FloatingHex-0.5` source modules.
+  `test/hackage.py` pins the archive SHA256s and extracts only specified
+  regular files. Add `--offline` to reuse downloaded archives.
+  This tests direct source imports, not Cabal dependency solving or Setup.hs.
+
+### Verified on x86-64 Windows, MinGW GCC 16.1.0
+
+The previous-seed bootstrap and `./build verify` reproduced the 6,503,330-byte
+C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
+All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
+tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
+programs and 79 unoptimized programs under GC stress. Only `Fusion` is
+skipped without optimization: its largest range contains 2^64 elements.
+GHC 9.8.4 agreed with this seed on 132 parity cases under the matrix
+above and on the four Hackage probes under GC stress. The suite caught
+incorrect prefix-minus binding, broken left sections, lossy Double output,
+escaping and empty-list/tuple rendering errors, invalid entry types, invalid
+negation and comparison/display of functions. This is finite coverage, not
+a guarantee that every accepted Haskell program runs correctly.
+
+The direct bootstrap removed the source rewriter and its private Prelude.
+The six stateful passes share `Uhs.Pass`. Entry setup lives in `rt/uhs.h`;
+short printable ASCII strings emit C literals. The C seed went from
+12,598,253 to 8,060,591 bytes. `src/**/*.hs` went from 17,353 to 9,893
+lines, of which 7,259 were a generated data copy. Counting handwritten
+compiler and bootstrap code separately (`src`, `bootstrap/*.py`, the old
+`bootstrap/Base.hs` and `test/embed-runtime.py`), 10,804 became 10,399.
+The runtime, libraries and tests are outside those handwritten counts.
+
+`Radix.hs` reads its input to test Float conversion at runtime. With the
+literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
+and `1.100000023841858` at -O0; UHS retained the single-precision rounding
+in both modes. The runtime-input version agrees across the tested builds.
+
+### Current optimizer and measurements
+
+`EGraph.hs` builds an acyclic equality graph over each application region in
+renamed Core. It interns applications by the two child class IDs, keeps the
+source expression as an option, and uses a local cost estimate for extraction.
+It can inspect a losing child form to match a consumer. Inline depth is three;
+templates must have a small binder-free body and may only duplicate atoms.
+This is a bounded search, not exhaustive saturation. `Fusion.hs` proves
+specific loop, tree and prefix-search shapes. Escaping tree producers use a
+runtime check of the delayed application before taking the fused path.
+`GraphRules` and `FusionFamilies` exercise alternate predicates, reductions,
+empty ranges, sharing, shadowing, lazy arguments and fallback paths.
+
+Windows x86-64, MinGW GCC 16.1.0 and GHC 9.8.4 `-O2`. These measurements are
+local samples, not cross-machine predictions. `python test/stress.py ./uhs.exe
+--ghc PATH_TO_GHC --samples 7` builds the two original sources under
+`test/bin/stress/` and compares each run's full output. Add `--runtime uhs-rt.o`
+after `./build runtime` for the split build. Each build is one sample; run
+times are seven-run medians including process startup. Split timings exclude
+the one-time runtime compilation. Both compilers use stripped executables.
+
+| Source | Build mode | UHS / GHC build (s) | UHS / GHC run (s) | UHS bytes |
+| --- | --- | ---: | ---: | ---: |
+| stress_test.hs | standalone `-Os` | 3.765 / 2.115 | 0.1314 / 0.2864 | 181,248 |
+| stress_test2.hs | standalone `-Os` | 5.647 / 2.454 | 1.3706 / 4.1795 | 190,976 |
+| stress_test.hs | split `-O2` | 0.822 / 2.173 | 0.0647 / 0.2911 | 192,512 |
+| stress_test2.hs | split `-O2` | 3.065 / 2.346 | 0.5967 / 4.0634 | 204,800 |
+
+`python test/compare.py ./uhs.exe --ghc PATH_TO_GHC --samples 7` separately
+reported the following median execution times (UHS / GHC in milliseconds):
+Loop 104.5 / 102.0, Range 9.9 / 77.7, Tree 80.8 / 103.9, Records 8.1 / 21.2,
+Patterns 8.4 / 22.2 and ModuleGraph 8.3 / 21.2. Tiny runs mostly measure
+startup. Loop was slightly faster under GHC.
+
+The C seed fell from 8,060,591 to 6,503,330 bytes. The stripped compiler
+fell from 7,723,520 (`-O1`) to 4,395,008 bytes (`-Os`). The C build time
+varied with load: the old seed took 230 s; the new one took 157–196 s.
+`python test/profile.py ./uhs.exe test/e2e/Hello.hs test/e2e/ModuleGraph.hs
+stress_test.hs stress_test2.hs src/Main.hs` measures only `--emit-module`,
+including compiler startup. Comparing the previous and current executables
+on the same sources, compiler self-emission was 72.7 / 54.3 s and estimated
+peak working set was 1,203 / 646 MiB. Hello was 2.24 / 0.12 s. The new
+collector skips completed indirections in heap fields while retaining
+explicit C update roots. `src/` now has 9,953 Haskell lines; parser, renamer
+and linker simplifications and moving the source Prelude into `lib/base/`
+offset most of the new optimization code, but the total grew by 60 lines.
+
+`src/Uhs/Worker.hs` then checks monomorphic Int functions for demand on all
+returning paths. Eligible functions keep their ordinary boxed entry for
+higher-order calls but execute on `uint64_t` slots. Tail calls update all
+parameters in parallel; non-tail calls save scalar continuations on the
+growable runtime stack. Workers make no Haskell heap allocations. Signed tests
+use `uhs_bits_to_i64`, and arithmetic wraps modulo 2^64. A fused mapped sum
+can call a unary worker directly without allocating elements or list cells.
+
+`--no-opt` bypasses the graph and worker passes. In both modes the emitter
+traces the closures reachable from `main`, preserves tags for pattern-only
+constructors and shares one lazy constructor allocation helper.
+Saturated calls use argument registers, explicit `seq` can avoid an update
+thunk, and suspended `+`, `-`, `*` operations use GC-traced continuations.
+`DeepArithmetic` checks both directions of lazy accumulator chains and boxed
+overflow at depth 100,000. `ScalarEdges` tests stack growth, argument swaps,
+and ranges at both Int bounds. Other recursive operations can still use C stack.
+
+### Language and project tests
+
+- `src/Uhs/Link.hs` checks imports, exports, aliases, cycles and module names.
+  Records lower to ordinary constructors, selectors, matches and updates.
+  Strict fields are forced when constructing the data. Bang and lazy patterns,
+  lambda-case, block arguments and multi-way if have executable tests.
+- `test/check.py` exercises the original `not-working/nbody.hs` and
+  `not-working/mandelbrot.hs` when present. Run `python test/check.py ./uhs.exe
+  nbody mandelbrot` for just those. Neither test needs GHC to compile or run.
+  GHC 9.8.4 agreed at 0, 1000 and 10000 N-body steps. At Mandelbrot width
+  256 all defined bytes matched. The source starts its byte counter at 1,
+  leaving the last byte of each row unwritten. UHS zero-fills allocations;
+  the independent raster oracle excludes those bytes.
+- `Specialize.hs` resolves concrete Storable methods and constrained numeric
+  uses after HM inference. `Kernel.hs` lowers strict, typed scalar loops to C.
+  The runtime implements bounded foreign storage with collector-traced
+  interior pointers, IORefs, channels and MVars. Tasks run cooperatively on
+  one thread. This is a subset of the corresponding base libraries; `Word8`
+  uses Int internally with byte conversion at storage, and `printf` supports
+  a single floating point conversion.
+- `System.IO` implements text and binary handles, scoped cleanup, strict
+  `hGetContents'` and chunked lazy `hGetContents`. IO failures unwind to the
+  current task's nearest catch; they are distinct from returning an `IOError`
+  as a value. `Data.Typeable` supplies typeOf, TypeRep and cast for concrete
+  types and simple explicit Typeable constraints. The nominal key includes
+  the defining module even when the displayed type names are identical.
+  `Control.Exception` supports typed throw, evaluate, throwIO, catch, try, catches/Handler,
+  SomeException, toException/fromException and displayException. Tests cover
+  same-named types in different modules, lazy payloads, rethrows, cleanup,
+  native IO errors and handler ordering. A synchronous `throw` memoizes the
+  exception in interrupted thunks. Runtime panics and asynchronous exceptions
+  are outside this mechanism.
+- `rt/platform.h` has Windows and POSIX host adapters. The Windows path
+  passed `test/parity/{Processes,Directories}.hs` (the POSIX path has not
+  been exercised here). Process tests use the test executable itself as
+  child, replacing the environment, passing empty/quoted arguments, redirecting
+  all three standard streams, and waiting twice. `proc` and `rawSystem` use
+  OS process creation; only `system` uses shell syntax. Waiting blocks the
+  cooperative scheduler. Pipes need to be drained before waiting if the child
+  can fill them. Directory tests cover recursive creation, file size, path
+  normalization, listing, metadata copying, modification times and deletion.
+  File timestamps currently use signed 64-bit Unix nanoseconds. The API is
+  partial; e.g. no arbitrary process working directory or UseHandle streams.
+- `foreign import ccall` supports delayed IO calls with C int, double and
+  borrowed NUL-terminated UTF-8 arguments, and void, scalar or copied CString
+  results. Both Int and CInt use checked C int conversion at this boundary.
+  `--link test/e2e/ForeignCalls.c test/e2e/ForeignCalls.hs -o calls` exercises
+  this path. The Isocline bridge supports scoped synchronous callbacks;
+  general callbacks and foreign exports are not supported.
+- The compiler passes method evidence for selected single-parameter classes,
+  including constrained list, tuple and unary constructor instances. Selected
+  functions with one receiver, a list of receivers, or two arguments of the
+  same class can forward hidden dictionaries across modules. Defaults are
+  compiled where the class is defined and can be used by instances in other
+  modules. Direct user-defined Eq/Ord/Show,
+  derived Show for monomorphic data, simple call-stack propagation and
+  higher-order uses have regression tests. Functor, Applicative, Monad,
+  MonadFail, Alternative and MonadPlus support concrete unary and partially
+  applied constructors. Linked do blocks use the same evidence as explicit
+  binds. This is not general higher-kinded inference or a full class solver.
+- Selected higher-kinded contexts carry tuples of method closures. Unary
+  constructor variables, MonadTrans, superclass defaults, typed result-directed
+  methods and local Read helpers are tested. `lib/base` holds source libraries
+  embedded by `build.c`; run `./build sources` after editing them
+  for a development build. The Set and Map subsets share a persistent AVL tree, with Ord
+  evidence at the key type even through tuple and synonym signatures. Generated
+  strict-last demand metadata lets the runtime reduce suitable right folds in
+  constant C stack space. The runtime object must be rebuilt for this ABI.
+- The ABI accepts up to 128 parameters/fields and uses 16-bit tag storage.
+  Tuples support up to 62 elements. Strict fields past the first 32 use
+  additional bitmap words. The direct ABI test reports `10100`.
+  Rebuild any precompiled runtime object. The inserted source Prelude supplies
+  list operations and Maybe; `-XNoImplicitPrelude` disables its implicit import.
+  Num dictionaries support selected operations; user Integral constraints
+  still specialize to Int. `Data.Ratio` distinguishes `Ratio Int` products
+  from arbitrary-precision `Rational` arithmetic and uses cross products for
+  ordering. Large decimal, hexadecimal and octal Integer expressions keep
+  their spelling until conversion into traced base-2^32 storage. Patterns
+  remain machine-sized. `fromRational` rounds an exact quotient once,
+  including subnormals and ties. `Numeric` supports machine-Int base
+  formatting, `GHC.Float` binary and decimal digits for nonnegative finite
+  Double values plus scalar tests and Float/Double conversion.
+- `FloatingHex-0.5` tests signed zero, subnormals, overflow, invalid input,
+  and `runQ` on both `quoteExp` and `quotePat` from its upstream quasiquoter.
+  The TH subset builds and inspects syntax and supports delayed IO in Q;
+  it does not implement arbitrary compile-time splices. Read supports selected
+  integers, booleans, strings and tuples, not the full Read grammar.
+- Strict Text stores UTF-8 in GC-traced blocks; `encodeUtf8` shares the block
+  with an immutable ByteString. Builders use lazy lists of packed chunks.
+  The concrete Monoid operations cover lists, Text and ByteString. Simple
+  Unicode case, whitespace and classification tables in `rt/unicode.h` were produced by
+  `ghc -e main test/gen-chars.hs` with GHC 9.8.4. They do not implement
+  multi-character case folding. ByteString slicing, strict binary file input,
+  selected Char8 operations and validated decodeUtf8 are tested. These modules implement subsets of
+  the packages, not a general package resolver.
+- `python test/compare.py ./uhs.exe --ghc PATH_TO_GHC` builds the same
+  sources with both compilers, checks the outputs and measures stripped file
+  sizes and median execution including startup. UHS uses a prebuilt runtime;
+  its one-time cost is reported separately. The six cases cover only a small
+  subset of Haskell, not general parity with GHC.
+
+### Koka 3.2.2 (39b4bec7327dbbcb2f83ce7aca5fe061931a4dc3)
+
+`python test/koka.py KOKA ISO_PATH --probe Config` builds `test/projects/ConfigProbe.hs` against
+the checkout's unmodified Platform.Config, Platform.Var, Platform.Runtime and
+Platform.Console, linking its `cconsole.c`. Verified output: `koka.kk`, `2.5!`,
+`True`. `--probe Printer` also compiles
+the upstream Lib.Printer and links Isocline's real C implementation (tested
+with v1.0.9). `lib/isocline` supplies the optional UHS terminal bindings.
+Verified output: `Koka printer` and `packed text`. Neither target uses GHC.
+
+`--probe Pretty` also compiles and
+executes the unmodified Lib.PPrint, Common.ColorScheme and Common.Failure
+modules. Its `test/projects/PrettyProbe.hs` exercises Doc comparison, Show,
+constrained pretty printing, updates of a 30-field record and caught IO errors.
+The output includes `Koka document`, `(ab, True)`, `True`, `caught by Koka`
+and `[one, two]` from a local instance using Koka's own Pretty default.
+Also verified with `PLATFORM_CPP="-DWINDOWS -D__GLASGOW_HASKELL__=706"`
+to exercise the upstream MVar and typed exception branches.
+
+`--probe Error` compiles and runs
+`test/projects/ErrorProbe.hs` with the upstream Platform.Filetime, Common.File,
+Common.Range, Common.Message and Common.Error dependencies. It extracts
+`hello` from a source range, combines ranges, formats and catches the same
+`demo/main.kk(1, 1): type error: incompatible types`, and reports `(42,1,17)`,
+`(12,0,7)` and `1` for warnings, partial results, fallback and fail. The
+separate `test/projects/FiletimeProbe.hs` built with `-XCPP -DWINDOWS
+-D__GLASGOW_HASKELL__=706 -iKOKA/src/Platform/cpp` and run in a scratch
+directory printed `86399999999999999`, `0.000000000001s`, `-0.000000000001s`,
+`True`, `True`. No Koka source changes or GHC are needed to run these probes.
+
+To reproduce the full `koka-plain` build from the UHS workspace, replace
+`KOKA` and `ISO_PATH` with the Koka v3.2.2 and Isocline v1.0.9 checkouts:
+
+```sh
+./build
+python test/hackage.py ./uhs.exe FloatingHex-0.5 --fetch-only
+python test/koka.py KOKA ISO_PATH
+./uhs-koka-plain.exe --version
+./uhs-koka-plain.exe --sharedir=KOKA --builddir=test/bin/native --fstdalloc --ccopts=-Dmalloc_usable_size=_msize -e test/koka/trees.kk
+./uhs-koka-plain.exe --sharedir=KOKA --builddir=test/bin/js --target=jsnode -e test/koka/hello.kk
+./uhs-koka-plain.exe --sharedir=KOKA --builddir=test/bin/js --target=jsnode test/koka/broken.kk
+```
+
+The C-built UHS compiled upstream `src/Main/plain/Main.hs`, with
+`bootstrap/koka-plain.h` supplying the Cabal version and variant macros.
+`--version` reports 3.2.2. Native C and Node ran the two programs (`42` and
+`hello from Koka`); the last command should fail with `string` versus `int`
+at `broken.kk(2,17)`. The MinGW flags select the system allocator instead of
+the optional mimalloc submodule and use the CRT's `_msize`. No edits to the
+Koka checkout are required. Windows full builds reserve a 1 GiB stack;
+256 MiB was insufficient. The integration script uses `-Os -s`.
+
+`--probe Name`, `--probe Unique`, `--probe Types` and `--probe Core` run upstream component tests.
+The probes exercise Common.Name's case-insensitive comparisons and round trip,
+Unique/UniqueT state threading, type-variable substitution and type printing
+(`(x : int) -> list<int>`), and Core.Core bottom-up and top-down rewrites
+(`(True,True,False)`, `[4,5,8]`, `[4,5,8]`, `True`).
+
+The explicit CPP value selects upstream's modern time implementation; the
+pre-706 fallback has a missing `=` before `case t of` and no `showTimeDiff`.
+This is a source compatibility switch, not a GHC dependency. `test/koka.py`
+uses `bootstrap/alex.py` to compile the upstream byte grammar and original
+actions into `test/bin/alex/Syntax/Lexer.hs`, outside the checkout. This
+generator supports the unwrapped latin1 subset, not every Alex directive.
+`--probe Lexer` exercised Koka's actual token and layout logic with nested
+comments, raw/escaped strings, non-ASCII text, numeric literals beyond Int
+and inserted braces. ByteString slices now share the traced source block.
+Isocline's optional `lib/isocline/bridge.c` uses synchronous string callbacks,
+with scoped IDs and moving-GC roots. The callback probe exercised nested
+entry, release and a stale handle; the ReadLine probe read piped input.
+`--probe Parse` ran the upstream parser on valid and malformed input, producing
+`("example",1)` and `True`. An important full-build regression was term
+substitution: `lookup` must use `Eq TName` (name only), even when the two
+annotations differ. Structural equality left dangling identifiers in the
+generated Koka C and JavaScript. `test/parity/KeyEquality.hs` isolates it.
+
+### Earlier native benchmark sample
+
+`test/compare.py`, GHC 9.8.4, Windows x86-64. Each build time is one sample;
+the UHS column excludes the one-time 3153.8 ms runtime object build. Runtimes
+are seven-run medians including process startup. Both compilers passed output
+comparisons. File sizes are stripped executable bytes.
+
+| Case | UHS/GHC build ms | UHS/GHC run ms | UHS/GHC bytes |
+| --- | ---: | ---: | ---: |
+| Loop | 331 / 3520 | 104.7 / 101.3 | 121856 / 7880192 |
+| Range | 407 / 2312 | 10.4 / 96.9 | 121856 / 7880192 |
+| Tree | 434 / 2227 | 85.4 / 114.5 | 121856 / 7880192 |
+| Records | 674 / 2420 | 9.0 / 21.5 | 128512 / 7883264 |
+| Patterns | 1110 / 2332 | 8.5 / 25.7 | 136704 / 7884800 |
+| ModuleGraph | 590 / 2733 | 7.9 / 26.2 | 129024 / 7882752 |
+
+### Integer worker benchmarks (earlier seed)
+
+`python test/check.py ./uhs.exe IntLoop IntTree MapSum --bench --split-runtime`
+checks golden results before timing seven runs per executable. Medians include
+Windows process startup. The baseline is the previous self-hosted seed using
+the same inputs, runtime linking mode and GCC `-O2`.
+
+| Workload | Previous run (ms) | Current run (ms) | Previous module bytes | Current module bytes |
+| --- | ---: | ---: | ---: | ---: |
+| IntLoop: 1,000,000 strict iterations | 271.5 | 11.9 | 16,482 | 10,957 |
+| IntTree: recursive Fibonacci, n=29 | 352.2 | 37.5 | 16,819 | 11,373 |
+| MapSum: 500,000 mapped values | 107.9 | 11.9 | 16,520 | 11,446 |
+
+GCC compilation is still the largest cost. Split C output also shrank for
+Stress (23,223 bytes), Interpreter (71,395) and MorePrelude (170,651), but
+their GCC times varied in both directions (1,361, 2,163 and 3,394 ms).
+
+### Earlier split-runtime baseline
+
+Median milliseconds from `python test/check.py ./uhs.exe --bench` and the
+same command with `--split-runtime`. Three samples for emission and GCC
+`-O2`, seven for execution. Split build times exclude the one-time object build.
+
+| Program | Standalone emit | GCC | Run | Split emit | GCC + object | Run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stress | 130.8 | 2990.7 | 37.4 | 51.3 | 1519.5 | 46.3 |
+| Interpreter | 205.9 | 3872.1 | 9.9 | 233.2 | 1852.7 | 14.6 |
+| MorePrelude | 506.4 | 5507.2 | 10.1 | 436.5 | 3016.5 | 10.9 |
+
+The remaining language gaps include package resolution, general type classes,
+arbitrary-precision integers and type-directed display of empty lists.
+The historical notes below describe earlier implementations and toolchains.
+
+## Original project notes
+
+Project: **uhs** — a self-hosting Haskell compiler that emits pure C99, with an
+acyclic e-graph optimizer, STG-style codegen, rustc-style diagnostics, and
+C-like compile times (module caching). Bootstrap toolchain: MicroHs (`mhs`
+0.17.3.0; MHSDIR points at its source tree).
+
+Goal (as specified by the user):
+- Compiler written in Haskell, bootstraps via mhs, then self-hosts: the
+  compiler compiled by itself, distributed as a single C99 file; only a C99
+  compiler needed to rebuild.
+- Output: portable C99, C-level runtime performance (STG→C like GHC<=4.x).
+- Optimizations via acyclic e-graphs over a let-normalized Core DAG.
+- Extremely fast compile times (per-module C output + cache).
+- Extremely good error messages (rustc-style: spans, notes, help suggestions,
+  error codes, colors).
+- Reach MicroHs feature parity, then push toward modern Haskell as far as
+  self-hosting allows.
+
+## Environment facts
+- mhs: `$MHSDIR/bin/mhs`.
+  - IMPORTANT: pass module *file paths with extension* on the cmdline
+    (e.g. `mhs Main.hs -o out`), or use `-iDIR` + bare module name; bare
+    module-name lookup seems flaky outside cwd. Use `.hs` file paths.
+  - `mhs FILE.hs -o exe` links runtime automatically. `mhs FILE.hs -o out.c`
+    emits a C file of combinators (not what we want; that's mhs's backend).
+- cc: gcc 13.3 (`cc` works). Linux x86_64.
+
+## Architecture decisions (stable — don't change lightly)
+- Runtime: `rt/rt.c` (C99), stop-the-world stop-and-copy GC, tagged pointers,
+  info-table-per-closure-layout, chunked stacks, STG eval with direct jump to
+  entry code, `main` entry from CAF.
+- Codegen: one C function per STG closure/function; case = dispatch on tag;
+  stack frames for case continuations; unboxed primitives via C ints/doubles.
+- Core IR: let-normalized, lambda-lifted DAG of unique IDs; hash-consed into
+  an acyclic e-graph (union-find e-classes); rewrites: inlining, beta/delta,
+  case-of-constructor, case-of-case, let-float, constant folding, CSE, arith
+  identities. Extraction = cheapest-node bottom-up.
+- Base library: `lib/` written in uhs-Haskell, ALSO compilable by mhs (used
+  only until uhs self-hosts; after that uhs compiles everything).
+- Bootstrap: stage0 = mhs builds uhs; uhs builds uhs; diff outputs; fixpoint.
+
+## Status log (append as work proceeds)
+
+### Session 1
+- [x] Environment verified: mhs works, gcc works.
+- [x] mhs quirk: pass file paths WITH extension (`mhs Main.hs -o x`).
+- [x] mhs error msgs already have spans (basic); rustc-style msgs are our job.
+- [x] Design: "seam" bootstrap — compiler source imports only `IOops` +
+      pure modules that exist in BOTH worlds: stage0 (mhs) uses
+      `seam-mhs/IOops.hs` wrapping mhs System.IO; self-hosted uses
+      `lib/IOops.hs` over our runtime. Pure code identical in both.
+- [x] RUNTIME ABI v2.1 (pinned, see rt/rt.c + rt/uhs.h):
+  - W = uintptr_t. Value encoding: bit0=0 -> heap pointer (or static info
+    pointer), bit0=1 -> immediate: Int=(i<<2)|1, Char=(c<<2)|3. NULL=0
+    means "hole", skipped by GC.
+  - Node = [info*][fields...]. Info = {label-id entry, tag, size, arity,
+    name}. Tags: 0 FWD, 1 DICT-record, 2.. con tags, 251 THUNK,
+    252 BLACKHOLE, 253 PAP, 254 IND, 255 FUN(not at runtime).
+  - One C `run()` loop per program with `switch(label)` dispatch (flat C
+    stack, STG-VM style). Entries AND ret-labels are case ids.
+  - Known call f a1..an: caller pushes [RET_site][arg_n ... arg_1] (RET
+    at top, args below), dispatches f's entry id. Callee opens its spill
+    frame (Sp -= m; zero), reads args at Sp[m+i], returns by
+    label=Sp[m]; Sp+=m+1; caller then Sp+=n and reads rt->val.
+  - FD(RET_site).nspills = n_args + m_callee_spills (combined bitmap).
+    Walk descends from spBase: p=&RET; mark p-1..p-n; p -= n+1.
+  - Case frames: [RET_c][k slots]; eval-of-value: label=Sp[k]; Sp+=k+1.
+  - Eval-of-thunk: BH the node, push [RET_eval][0 slots], dispatch
+    thunk entry; thunk pops its own frame; RET_eval re-reads the
+    scrutinee and returns to the case frame.
+  - Thunk update: NODE[1]=NODE[1]; NODE[0]=IND; NODE[1]=val (GC-safe
+    intermediate states). BH = [info_bh] (size 0).
+  - Every intermediate value crossing a potential GC lives in a frame
+    slot (C locals are NOT GC roots). rt->node/val/ar/ar2 are roots.
+  - Copying semi-space GC (Cheney scan), statics = registered CAF cells.
+  - Over-saturation eliminated in Core (f a1..an extra -> let g = f a1..an
+    in g extra). Under-saturation builds PAP. Unknown calls: eval-apply.
+  - v1: whole-program single .c emission; per-module binary cache
+    (.uhc) so re-emission skips recompilation; cc does the rest.
+  - Later optimization: "leaf" fast path emitting plain C functions for
+    eval-free bodies (selectors, arith, small combinators).
+- [x] v1 prims: Int64 arith/cmp/bitops, Double arith/cmp, Char, seq,
+      putChar/getChar/printInt/printStr, readFile/writeFile whole-file,
+      getArgs, exit. Strings = [Char] lists; C helpers build/walk them.
+
+### Next steps
+- [x] rt/rt.c + rt/uhs.h + test/abi_test.c: ABI VALIDATED (prints 10100,
+      sum [1..100]*2, exercises CAF/thunk/case/call/tailcall paths).
+      Known-call args live in the callee-visible frame ABOVE the RET word:
+      frame = [slots m][args n][RET]; return pops all at once:
+      label = Sp[m+n]; Sp += m+n+1.
+- [x] Lexer complete + validated (src/Uhs/Lex.hs):
+      - two phases: lexRaw then addLayout (virtual { } ; via ctx stack
+        CParen/CBrace/CLay indent/opener); openers where/let/do/of push
+        indent = col of NEXT token (or empty {} if next is closer/braces);
+        `in` pops until innermost let; line-start pops ind>c, VSemi at ind==c.
+      - literals: escapes \n \^X \ESC-name \65 \o \x \& gaps; floats w/
+        exponents; 0x/0o; underscore separators; qualified names merged.
+      - DEBUG LESSONS: palt must keep FURTHEST error (position-prefixed
+        messages + palt comparing them); mhs needs explicit Applicative
+        instance; palts takes a LIST of alternatives.
+- [x] Parser (src/Uhs/Parse.hs) + fixity (src/Uhs/Fixity.hs): supported t1
+      constructs parse and resolve; regression suite covers tuples, guards,
+      backtick operators, case alternatives, and do/where layout.
+- [x] Executable transpiler v1: Ren/TypeCheck/Desugar/ClosureConvert/EmitC;
+      generated programs run through the direct-C runtime with copying GC.
+- [x] Single-file C99 output: --emit-c embeds uhs.h + rt.c + generated code;
+      the result needs only a C99 compiler, not the project runtime files.
+- [ ] EGraph optimizer, import resolver, type classes, full self-hosting.
+
+### Frontend notes (for continuation)
+- HsOpChain/PInfixChain are FLAT chains; Uhs.Fixity.resolveFixities
+  (precedence climbing, user decls > defaults > infixl 9) turns them into
+  HsInfixApp/PInfix trees. Called from Main after parseModule.
+- Anonymous modules receive an implicit top-level layout block in addLayout,
+  just like the explicit module `where` body. `where` closes an immediately
+  enclosing implicit do block so it can attach to the surrounding alt/binding.
+- Uhs.Ren.renameModule returns a renamed HsModule plus RenTable. Internal
+  names start with NUL (impossible in source identifiers); free/qualified
+  names remain unresolved until the import resolver. Handles recursive
+  groups, shadowing, fresh pattern binders, let/where/case/do scopes, and
+  duplicate binding diagnostics.
+- Main runs lex -> parse -> fixity -> rename -> HM type inference -> Core
+  desugar -> closure conversion -> direct C99 emission. Usage:
+  `uhs0 INPUT.hs -o PROGRAM` and `uhs0 --emit-c INPUT.hs -o OUTPUT.c`.
+  UHS_HOME optionally locates rt/ (default `.`). Compiler-produced .uhs.c
+  files are standalone and include the runtime.
+- Tests: `test/run-tests.sh` builds and runs all frontend/type/Core/runtime,
+  feature, IO, GC/tail-call stress, and standalone-C tests.
+
+### Direct-C backend notes (current emitter)
+- Uhs.Emit emits one C entry per closure/constructor and a generated
+  uhs_invoke dispatcher. Entries take (rt,node,argc,argv); runtime labels
+  1..999 are builtins, generated labels start at 1000. Generic uhs_eval and
+  uhs_apply implement IND/thunk update, FUN/PAP application, and IO actions.
+- Every generated W temporary has a scoped UhsRoot; arguments/captures are
+  copied into rooted slots before allocation. Static CAF thunks reserve an
+  extra word for the eventual IND. Local thunks also reserve at least two
+  words. Constructors have separate FUN and data info tables.
+- Tail-position LApp nodes return a (tail_fn,tail_arg) request instead of a
+  nested C call. uhs_apply trampolines these requests, so tail recursion uses
+  constant C stack. Match/guard/let bodies propagate tail position.
+- GC scans scoped roots, argument registers, tail-call registers, legacy
+  stack frames, and static CAFs. Boxed Double payloads are not scanned.
+  uhs_alloc grows the semispace and recollects when live data leaves too
+  little room. Stress tests cover 100k tail calls and large lazy lists.
+- HM checker supports functions, patterns, guards, let/where/case, tuples,
+  lists, comprehensions, user data, signatures, and IO do blocks. Runtime
+  builtins include arithmetic/comparison, higher-order combinators, lazy
+  lists/enums, show/error, and delayed IO (print/string/char/getLine/getChar/
+  return/bind/fmap).
+- Backend v1 limits: single module/no import resolver; no type classes or
+  constraint solving; non-variable pattern bindings rejected; max arity 8;
+  record expressions and qualified operators remain unsupported; bang/tilde
+  strictness is erased; Show/Eq are primitive rather than deriving-based;
+  no EGraph optimizer or self-hosting yet.
+
+### Legacy stack-codegen invariants learned from abi_test
+1. Every intermediate value crossing a potential GC (alloc) must be in a
+   frame slot or in rt->{node,val,ar,ar2}. C locals are not roots.
+2. Alloc closures bottom-up when building multiple nodes: alloc child,
+   store to frame slot, then alloc parent referencing the slot.
+3. Entry: Sp -= m (zero-fill); copy args from Sp[m+i]; do NOT pop at
+   entry. Return: label = Sp[m+n]; Sp += m+n+1.
+4. FD(RET_site).nspills = n_args + m_callee_spills (bitmap relative to
+   p=&RET slot: bit i-1 <-> slot p-i).
+5. Case on already-evaluated value: label=Sp[k]; Sp += k+1 (k = case
+   frame size, static per block).
+6. Thunk entry: Sp -= m; copy NODE[1..]; BH; compute; return
+   label = Sp[m], Sp += m+1. RET_eval body re-dispatches the case.
+7. BH = [info_bh] size 0. Update order: NODE[0]=IND_info; NODE[1]=val.
+   (Writing val first would expose stale fields to a GC in between.)
+
+### Session 2 — reliability hardening, full-width Int, differential parity
+- [x] **Alias-safe node access**: introduced `uhs_info_at` (memcpy-based) in rt/uhs.h and rt/rt.c; all generated guards, pattern matches, and double operations now use it. Removed unsafe direct pointer casts.
+- [x] **Full-width boxed Int**: added `TAG_INT` (247) with 64-bit payload; `uhs_mk_int`, `uhs_is_int_value`, `uhs_int_value`. Immediate range unchanged (up to 61 bits on 64-bit). Arithmetic helpers (`uhs_int_add`, `uhs_int_sub`, `uhs_int_mul`, `uhs_int_quot`, `uhs_int_rem`, `uhs_int_div`, `uhs_int_mod`, `uhs_int_pow`) use `int64_t`/`uint64_t` with two's-complement wrapping and `memcpy` for bit-conversion. Division by zero and `INT64_MIN / -1` guarded.
+- [x] **GC padding & static thunk registration**: `uhs_alloc` enforces minimum 2-word allocation; `uhs_node_words` pads copied/scanned nodes so forwarding pointers fit. `uhs_mk_nil` returns static `UHS_NIL`. `registerTop` now registers capture-free local `LThunk` nodes (CAFs) as GC roots, preventing premature collection of their indirections.
+- [x] **Heap/stack/buffer overflow guards**: `uhs_alloc` checks `n > hpLim - hp`; stack checks in `uhs_stack_check`; `uhs_buf_grow` caps growth.
+- [x] **Strict C sanity**: `-Wall -Wextra -pedantic` builds clean (only unused-label warnings). ASan/UBSan passes for Features, Stress, BigInt standalone binaries.
+- [x] **Double formatting parity**: `show` for Double now matches MicroHs/GHC: scientific notation with `.0` before exponent, no leading `+` in exponent, no leading zeros in exponent (e.g., `1.0e20`, `1.5e-10`, `1.0e-5`).
+- [x] **`min`/`max` NaN semantics**: fixed `L_MAX` to use `order <= 0 ? b : a` (matches Haskell's `if x <= y then y else x`). `L_MIN` already correct. Comparison ops treat NaN as unordered (order 2).
+- [x] **Negative float literal parsing**: `(-1.0)` now parsed as `HsNegApp` (negation) instead of a right-section, fixing type error.
+- [x] **Literal validation**: `validateLiterals` rejects integer literals outside `int64_t` range with a clear error.
+- [x] **Durable differential testing**: added `test/differential/` with `Numeric.hs` (explicit Int/Double) and `Language.hs` (data types, laziness, higher-order, list combinators, guards, case, let). Harness `test/differential/run.sh` compiles with both uhs0 and MicroHs (`mhs -r`) and diffs output; integrated into `test/run-tests.sh`. Both tests pass.
+- [x] **Full regression suite green**: `test/run-tests.sh` passes (frontend 14, renamer 12, type 39, core 9, ABI/runtime, e2e, IO, stress, standalone, sanitizer, differential).
+
+Outstanding limitations (same as before):
+- No import resolver / multiple modules.
+- No type classes / constraint solving / deriving / records / qualified operators / fundeps.
+- Non-variable pattern bindings rejected.
+- Max arity 8.
+- `Integer` is effectively 64-bit `Int`; arbitrary-precision integers not supported.
+- No EGraph optimizer or self-hosting yet.
+
+Next priorities:
+1. Expand differential test coverage (more MicroHs base library functions: `take`, `drop`, `zip`, `zipWith`, `iterate`, `repeat`, `replicate`, `elem`, `notElem`, `maximum`, `minimum`, `lines`, `words`, `unlines`, `unwords`, `read`, etc.) and ensure parity.
+2. Implement a minimal `Show` for lists (non-String) by recursively showing elements, to enable printing lists of Int etc. without type classes.
+3. Continue reliability audit: fuzz runtime with random programs, verify GC never miscompiles.
+4. Incrementally add language features toward MicroHs parity (imports, type classes, records) while preserving the no-miscompile guarantee.

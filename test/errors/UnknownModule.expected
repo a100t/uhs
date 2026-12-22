@@ -1,0 +1,8 @@
+error[E0432]: module not found
+  --> test/errors/UnknownModule.hs:1:1
+  |
+ 1 | import Missing.Math
+  | ^^^^^^
+  |
+   = note: cannot find module Missing.Math
+   = help: expected a source file at test/errors/Missing/Math.hs

@@ -1,0 +1,7 @@
+error[E0432]: unknown import
+  --> test/errors/HiddenExport.hs:2:1
+  |
+ 2 | import Imports.Hidden (private)
+  | ^^^^^^
+  |
+   = note: module Imports.Hidden does not export 'private'

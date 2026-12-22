@@ -1,0 +1,8 @@
+error[E0003]: ambiguous operator chain
+  --> test/errors/OperatorChain.hs:1:25
+  |
+ 1 | main = print (0 < 1 + 2 < 4)
+  |                         ^
+  |
+   = note: non-associative operator '<'
+   = help: use parentheses or combine separate comparisons with `&&`

@@ -1,0 +1,7 @@
+error[E0003]: invalid record field
+  --> test/errors/UnknownField.hs:2:21
+  |
+ 2 | main = print (item (Box { size = 2 }))
+  |                     ^^^
+  |
+   = note: unknown record field 'size' for Box

@@ -1,0 +1,7 @@
+error[E0432]: cyclic import
+  --> test/errors/Imports/Cycle.hs:2:1
+  |
+ 2 | import ModuleCycle
+  | ^^^^^^
+  |
+   = note: cyclic import of ModuleCycle: ModuleCycle Imports.Cycle ModuleCycle

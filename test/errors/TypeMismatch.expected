@@ -1,0 +1,8 @@
+error[E0308]: type mismatch
+  --> test/errors/TypeMismatch.hs:2:11
+  |
+ 2 | main = if 42 then putStrLn "yes" else putStrLn "no"
+  |           ^^
+  |
+   = note: type mismatch: cannot unify 'Int' with 'Bool'
+   = help: the condition after `if` must be Bool; use a comparison such as `x /= 0` for an Int

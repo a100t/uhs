@@ -1,0 +1,8 @@
+error[E0005]: integer literal out of range
+  --> test/errors/IntegerTooBig.hs:1:14
+  |
+ 1 | main = print 9223372036854775808
+  |              ^^^^^^^^^^^^^^^^^^^
+  |
+   = note: integer literal outside the 64-bit Int range
+   = help: use a literal between -9223372036854775808 and 9223372036854775807
