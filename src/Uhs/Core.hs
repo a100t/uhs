@@ -91,11 +91,13 @@ data LExpr
   = LVar String
   | LLit Literal
   | LApp LExpr LExpr
-  | LDelay String String (Maybe String)
+  | LRecur Int [LExpr] -- saturated tail jump; first argument slot follows captures
+  | LDelay String [LExpr] -- simple arguments, evaluated or deferred by the RTS
   | LDispatch [(String,String)] LExpr -- (producer thunk, fused entry), ordinary fallback
   | LMakeClosure String [String]
   | LLet [LBind] LExpr
   | LStrict String LExpr LExpr
+  | LScalar [String] IntTerm -- demanded, straight-line integer expression
   | LMatch [LExpr] [LClause]
   | LWorker IntBody
   | LChecked IntBody LExpr
@@ -543,28 +545,29 @@ constructorShape (A.HsRecConDecl _ name fields) = (name, map snd fields)
 -- Closure conversion state --------------------------------------------------
 
 type C a = Pass CState a
-data CState = CState Int [LClosure]
+type Demand = String -> Int -> Int
+data CState = CState Int [LClosure] (Maybe Demand)
 
 freshClosureName :: C String
-freshClosureName = Pass (\(CState n closures) ->
-  Right ('\0' : "closure" ++ show n, CState (n + 1) closures))
+freshClosureName = Pass (\(CState n closures demand) ->
+  Right ('\0' : "closure" ++ show n, CState (n + 1) closures demand))
 
 addClosure :: LClosure -> C ()
-addClosure closure = modify (\(CState n closures) -> CState n (closure : closures))
+addClosure closure = modify (\(CState n closures demand) -> CState n (closure : closures) demand)
 
 -- | Convert all Core bindings to static or dynamically allocated closures.
 closureConvert :: CoreModule -> Either String LModule
-closureConvert = closureConvertWith (\_ _ _ -> Nothing)
+closureConvert = closureConvertWith Nothing (\_ _ _ -> Nothing)
 
 -- Select workers before allocating any lazy argument closures. An ineligible
 -- definition takes exactly the same conversion path as an unoptimized one.
-closureConvertWith :: (String -> [String] -> Expr -> Maybe Entry) -> CoreModule -> Either String LModule
-closureConvertWith select (CoreModule binds constructors) =
+closureConvertWith :: Maybe Demand -> (String -> [String] -> Expr -> Maybe Entry) -> CoreModule -> Either String LModule
+closureConvertWith demand select (CoreModule binds constructors) =
   case duplicateTopNames binds of
     Just name -> Left ("duplicate top-level binding for '" ++ name ++ "'")
-    Nothing -> case runPass (mapM_ (convertTopBind select) binds) (CState 0 []) of
+    Nothing -> case runPass (mapM_ (convertTopBind select) binds) (CState 0 [] demand) of
       Left err -> Left err
-      Right ((), CState _ closures) ->
+      Right ((), CState _ closures _) ->
         Right (LModule (reverse closures) (map bindName binds) constructors)
 
 duplicateTopNames :: [Bind] -> Maybe String
@@ -586,7 +589,7 @@ convertTopBind select (Bind name expr) = case expr of
       Nothing -> convertExpr params body
       Just (Replace worker) -> pure worker
       Just (Checked worker) -> fmap (LChecked worker) (convertExpr params body)
-    addClosure (LClosure name LFun [] params body')
+    addFunction name name [] params body'
   _ -> do
     body' <- convertExpr [] expr
     addClosure (LClosure name LThunk [] [] body')
@@ -596,6 +599,30 @@ lambdaSpine (Lam param body) =
   let (params, result) = lambdaSpine body
   in (param : params, result)
 lambdaSpine expr = ([], expr)
+
+-- A local recursive reference has the binder's ID, not the generated
+-- closure's label. At a saturated self-call the environment is unchanged.
+-- Only propagate tail position through constructs that return the result
+-- directly. In particular, a trial still needs to inspect its result.
+addFunction :: String -> String -> [String] -> [String] -> LExpr -> C ()
+addFunction name label captured params body = do
+  mode <- inspect (\(CState _ _ d) -> d)
+  let entry = case mode of { Nothing -> body; Just _ -> loop body }
+  addClosure (LClosure label LFun captured params entry)
+  where
+    loop e@(LApp _ _) = call e []
+      where
+        call (LApp f x) args = call f (x:args)
+        call (LVar f) args | f == name && length args == length params = LRecur (1+length captured) args
+        call _ _ = e
+    loop (LMatch xs cs) = LMatch xs (map clause cs)
+    loop (LLet bs e) = LLet bs (loop e)
+    loop (LStrict n x e) = LStrict n x (loop e)
+    loop (LChecked w e) = LChecked w (loop e)
+    loop e = e
+    clause (LClause ps (LBody e)) = LClause ps (LBody (loop e))
+    clause (LClause ps (LGuards gs)) = LClause ps (LGuards [(g,loop e) | (g,e) <- gs])
+    clause c = c
 
 -- The [String] argument is the set of variables that are lexically capturable
 -- in the current closure.  Globals and builtins are intentionally absent.
@@ -610,15 +637,17 @@ convertExpr available expr = case expr of
     let n = length args
     addClosure (LClosure name LFun [] (replicate n "") (LKernel (replicate n False) code))
     convertApp available (Var name) args
-  -- A nonrecursive binding explicitly forced by seq needs neither an
-  -- updatable closure nor a second thunk around the continuation.
-  Let [Bind n rhs] (App (App (Var "seq") (Var v)) body)
-    | n == v && not (n `elem` freeVarsExpr rhs) -> do
-      value <- convertExpr available rhs
-      next <- convertExpr (n:available) body
+  -- Peel strict bindings in demand order, not declaration order. Later
+  -- bindings may use a peeled value; never split a recursive dependency.
+  Let binds (App (App (Var "seq") (Var n)) body)
+    | Just rhs <- lookup n [(v,e) | Bind v e <- binds],
+      not (any (`elem` map bindName binds) (freeVarsExpr rhs)) -> do
+      value <- convertForced available rhs
+      let rest = [b | b@(Bind v _) <- binds,v /= n]
+      next <- convertExpr (n:available) (if null rest then body else Let rest body)
       pure (LStrict n value next)
   App (App (Var "seq") a) b -> do
-    value <- convertExpr available a
+    value <- convertForced available a
     next <- convertExpr available b
     pure (LStrict "\0seq" value next)
   App _ _ -> convertApp available expr []
@@ -638,7 +667,7 @@ convertExpr available expr = case expr of
     let matched = LMatch [arg] clauses'
     pure (if null bindings then matched else LLet bindings matched)
   Match scruts clauses -> do
-    scruts' <- mapM (convertExpr available) scruts
+    scruts' <- mapM (convertForced available) scruts
     clauses' <- mapM (convertClause available) clauses
     pure (LMatch scruts' clauses')
 
@@ -649,13 +678,54 @@ irrefutable (PAs _ p) = irrefutable p
 irrefutable (PDelayed _ _) = True
 irrefutable _ = False
 
+-- A strict region ends at a call, binder, or potentially failing operation.
+-- The variable vector is in first-demand order. Repeated leaves share one
+-- unboxing, and intermediate results never become heap nodes. Tail calls
+-- into lazy arithmetic still use the runtime's pending-update stack.
+scalarRegion :: Expr -> Maybe LExpr
+scalarRegion e@(App (App (Var _) _) _) =
+  let names = distinctNames (leaves e)
+      slots = zip names [0..]
+      leaves (Var n) = [n]
+      leaves (App (App (Var _) x) y) = leaves x ++ leaves y
+      leaves _ = []
+      term (Var n) = case lookup n slots of
+        Just i -> Just (KSlot i)
+        Nothing -> Nothing
+      term (Lit (LInt n)) = Just (KLit n)
+      term (App (App (Var op) x) y) | total op y = do
+        a <- term x
+        b <- term y
+        pure (KBin op a b)
+      term _ = Nothing
+      total op (Lit (LInt d)) | d > 0 && op `elem` ["quot","rem","div","mod"] = True
+      total op _ = op `elem` ["+","-","*"]
+  in case term e of
+    Just tree | null (drop 32 names) -> Just (LScalar names tree)
+    _ -> Nothing
+scalarRegion _ = Nothing
+
+convertForced :: [String] -> Expr -> C LExpr
+convertForced available e = do
+  demand <- inspect (\(CState _ _ d) -> d)
+  case demand of
+    Just _ -> case scalarRegion e of
+      Just scalar -> pure scalar
+      Nothing -> convertExpr available e
+    _ -> convertExpr available e
+
 -- Allocate argument thunks together so a saturated call still has a visible
--- application spine. No argument is forced by this transformation.
+-- application spine. A proved first demand can consume a scalar producer
+-- directly. Keep arbitrary recursive expressions behind an update frame.
 convertApp :: [String] -> Expr -> [Expr] -> C LExpr
 convertApp available (App f a) args = convertApp available f (a : args)
 convertApp available f args = do
   fun <- convertExpr available f
-  pieces <- mapM (convertArgument available) args
+  demand <- inspect (\(CState _ _ d) -> d)
+  let first = case (demand,f) of { (Just d,Var n) -> d n (length args); _ -> -1 }
+      argument (i,e) | i == first, Just x <- scalarRegion e = pure ([],x)
+      argument (_,e) = convertArgument available e
+  pieces <- mapM argument (zip [0..] args)
   let binds = concatMap fst pieces
       call = foldl LApp fun (map snd pieces)
   pure (if null binds then call else LLet binds call)
@@ -669,8 +739,8 @@ convertArgument available expr = case expr of
   Var _ -> direct
   Lit _ -> direct
   Lam _ _ -> direct
-  App (Var f) (Var x) -> pure ([],LDelay f x Nothing)
-  App (App (Var f) (Var x)) (Var y) | f /= "seq" -> pure ([],LDelay f x (Just y))
+  App (Var f) x | small x -> delay f [x]
+  App (App (Var f) x) y | f /= "seq" && small x && small y -> delay f [x,y]
   _ -> do
     let captured = captures available expr
     closureName <- freshClosureName
@@ -679,6 +749,13 @@ convertArgument available expr = case expr of
     let binder = closureName ++ "_arg"
     pure ([LBind binder closureName LThunk captured], LVar binder)
   where
+    small (Var _) = True
+    small (Lit (LInt n)) = n >= -536870912 && n < 536870912
+    small (Lit (LChar _)) = True
+    small _ = False
+    delay f args = do
+      values <- mapM (convertExpr available) args
+      pure ([], LDelay f values)
     direct = do
       expr' <- convertExpr available expr
       pure ([], expr')
@@ -699,7 +776,7 @@ convertLocalBind recursiveAvailable (Bind name expr) = do
     Lam _ _ -> do
       let (params, body) = lambdaSpine expr
       body' <- convertExpr (params ++ captured) body
-      addClosure (LClosure closureName LFun captured params body')
+      addFunction name closureName captured params body'
       pure (LBind name closureName LFun captured)
     _ -> do
       body' <- convertExpr captured expr
@@ -734,7 +811,7 @@ convertRight available (Guards guards) = do
   pure (LGuards guards')
   where
     convertGuard (guard, expr) = do
-      guard' <- convertExpr available guard
+      guard' <- convertForced available guard
       expr' <- convertExpr available expr
       pure (guard', expr')
 

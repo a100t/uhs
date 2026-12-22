@@ -3,6 +3,7 @@
 module Uhs.EGraph (optimizeModule) where
 
 import Uhs.Core
+import Uhs.Demand (demands)
 import Uhs.Ast (HsDecl)
 import Uhs.Fusion (fuseLoops, treeRules, rangeMap, rangeUse, listReducer)
 import Uhs.Index
@@ -117,7 +118,8 @@ template (Bind name rhs) = collect [] rhs
 
 optimizeModule :: [(String,String)] -> TypeInfo -> [HsDecl] -> CoreModule -> Either String LModule
 optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
-  converted <- closureConvertWith (selectEntry extended ds core) (CoreModule (map binding (extras ++ binds)) cons)
+  let extracted = CoreModule (map binding (extras ++ binds)) cons
+  converted <- closureConvertWith (Just (demands extracted)) (selectEntry extended ds core) extracted
   pure (guardedFusion pairs converted)
   where
     types = indexNames env

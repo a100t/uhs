@@ -114,11 +114,13 @@ reachable env mainName = visit Vacant [mainName]
       LKernel _ _ -> []
       LForeign _ _ _ -> []
       LApp f x -> symbols f ++ symbols x
-      LDelay f x y -> f:x:maybe [] (\v -> [v]) y
+      LRecur argsOffset args -> concatMap symbols args
+      LDelay f args -> f:concatMap symbols args
       LDispatch cases fallback -> map snd cases ++ symbols fallback
       LMakeClosure n _ -> [n]
       LLet binds body -> [n | LBind _ n _ _ <- binds] ++ symbols body
       LStrict _ x body -> symbols x ++ symbols body
+      LScalar names _ -> names
       LMatch xs clauses -> concatMap symbols xs ++ concatMap clauseSymbols clauses
     clauseSymbols (LClause _ (LBody e)) = symbols e
     clauseSymbols (LClause _ (LTrial e)) = symbols e
@@ -478,8 +480,10 @@ emitClosureWithBindings env (lbl, LClosure _ _ captures params body) =
           Left err -> abort err
           Right (text,_) -> pure text
         (code,res) <- emitIn True env bindings fallback
-        pure (fast ++ code,res)
-      _ -> emitIn True env bindings body
+        pure (fast ++ "recur: ;\n" ++ code,res)
+      _ -> do
+        (code,res) <- emitIn True env bindings body
+        pure ("recur: ;\n" ++ code,res)
     bindings = zip (captures ++ params) [1..]
     firstFree = 1 + length captures + length params
 
@@ -501,12 +505,16 @@ emitIn tail env bindings expr = case expr of
   LLit literal -> do
     result <- freshTemp
     pure (emitLiteral result literal, result)
-  LDelay f x y -> do
+  LDelay f args -> do
     result <- freshTemp
-    let ref = resolveName env bindings
-    fn <- ref f
-    a <- ref x
-    b <- maybe (pure "0") ref y
+    let operand (LVar n) = resolveName env bindings n
+        operand (LLit (LInt i)) = pure ("UHS_MKINT(" ++ cIntLiteral i ++ ")")
+        operand (LLit (LChar c)) = pure ("UHS_MKCHAR(" ++ show (fromEnum c) ++ ")")
+        operand _ = abort "backend: non-atomic deferred argument"
+    fn <- resolveName env bindings f
+    values <- mapM operand args
+    let a = head values
+        b = case values of { [_,v] -> v; _ -> "0" }
     pure ("  " ++ temp result ++ " = uhs_defer(rt," ++ fn ++ "," ++ a ++ "," ++ b ++ ");\n",result)
   LDispatch cases fallback -> do
     -- Compare entry IDs, not info addresses: dead thunk definitions may
@@ -522,6 +530,11 @@ emitIn tail env bindings expr = case expr of
       ++ concat branches ++ "  }\n" ++ code,result)
   LApp fun arg -> case saturated env bindings expr [] of
     Just (name,args) -> emitKnown tail env bindings name args
+    Nothing | Just (local,args) <- indirect bindings expr [] -> do
+      code <- arguments env bindings args
+      result <- freshTemp
+      let call = "uhs_apply_many(rt," ++ temp local ++ "," ++ show (length args) ++ (if tail then ",1)" else ",0)")
+      pure (code ++ "  " ++ temp result ++ " = " ++ call ++ ";\n",result)
     Nothing -> do
       (funCode, funTemp) <- emitExpr env bindings fun
       (argCode, argTemp) <- emitExpr env bindings arg
@@ -547,6 +560,19 @@ emitIn tail env bindings expr = case expr of
     (before,slot) <- emitExpr env bindings value
     (after,result) <- emitIn tail env ((n,slot):bindings) body
     pure (before ++ "  " ++ temp slot ++ " = uhs_eval(rt, " ++ temp slot ++ ");\n" ++ after,result)
+  LScalar names tree -> do
+    result <- freshTemp
+    values <- mapM (resolveName env bindings) names
+    (_,expression) <- workerValue tree
+    let load (i,v) = "  " ++ workerSlot i ++ "=uhs_force_bits(rt," ++ v ++ ");\n"
+    pure ("{ uint64_t v[" ++ show (max 1 (length names)) ++ "];\n"
+      ++ concatMap load (zip [0..] values) ++ "  " ++ temp result
+      ++ "=uhs_mk_int(rt,uhs_bits_to_i64(" ++ expression ++ ")); }\n",result)
+  LRecur first args -> do
+    -- Arguments are evaluated into rooted slots before any overwrite.
+    -- Dead locals must not keep the previous iteration's graph alive.
+    code <- arguments env bindings args
+    pure (code ++ "  UHS_RECUR(" ++ show first ++ "," ++ show (length args) ++ ");\n",0)
   LWorker _ -> abort "backend: nested scalar worker"
   LChecked _ _ -> abort "backend: nested checked worker"
   LKernel _ _ -> abort "backend: nested scalar kernel"
@@ -600,14 +626,25 @@ emitKnown tail env bs "\0sumMapRange" args@[LVar f,lo,hi] =
     _ -> emitRegistered tail env bs "\0sumMapRange" args
 emitKnown tail env bs name args = emitRegistered tail env bs name args
 
-emitRegistered :: Bool -> ModEnv -> [(String,Int)] -> String -> [LExpr] -> EM (String,Int)
-emitRegistered tail env bindings name args = do
-  target <- resolveName env bindings name
+arguments :: ModEnv -> [(String,Int)] -> [LExpr] -> EM String
+arguments env bindings args = do
   parts <- mapM (emitExpr env bindings) args
   let stores = concat ["  rt->ar[" ++ show i ++ "] = " ++ temp t ++ ";\n"
                       | (i, (_, t)) <- zip [0..] parts]
-      code = concatMap fst parts ++ stores
-      arity = show (length args)
+  pure (concatMap fst parts ++ stores)
+
+indirect :: [(String,Int)] -> LExpr -> [LExpr] -> Maybe (Int,[LExpr])
+indirect bs (LApp f x) args = indirect bs f (x:args)
+indirect bs (LVar n) args@(_:_:_) | length args <= 128 = case lookup n bs of
+  Just slot -> Just (slot,args)
+  _ -> Nothing
+indirect _ _ _ = Nothing
+
+emitRegistered :: Bool -> ModEnv -> [(String,Int)] -> String -> [LExpr] -> EM (String,Int)
+emitRegistered tail env bindings name args = do
+  target <- resolveName env bindings name
+  code <- arguments env bindings args
+  let arity = show (length args)
   case findName name (constructorTable env) of
     Just (lbl,_) -> do
       result <- freshTemp

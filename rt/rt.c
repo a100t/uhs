@@ -833,6 +833,16 @@ static W uhs_make_node(UhsRT *rt, UhsInfo *info, int nfields,
 /* Small lazy applications share two entries instead of generating a C
    function per site. As with a normal thunk, evaluation updates the node. */
 W uhs_defer(UhsRT *rt, W fn, W x, W y) {
+  /* Total primitives on values already in WHNF need no heap thunk. This
+     must not enter either operand: even an unused argument can diverge. */
+  if (fn == (W)uhs_fun_id && !y) return x;
+  if (fn == (W)uhs_fun_const && y) return x;
+  if (y && (fn == (W)uhs_fun_add || fn == (W)uhs_fun_sub || fn == (W)uhs_fun_mul)
+        && uhs_is_int_value(x) && uhs_is_int_value(y)) {
+    uint64_t a = (uint64_t)uhs_int_value(x), b = (uint64_t)uhs_int_value(y);
+    uint64_t z = fn == (W)uhs_fun_add ? a+b : fn == (W)uhs_fun_sub ? a-b : a*b;
+    return uhs_mk_int(rt,uhs_bits_to_i64(z));
+  }
   return uhs_make_node(rt,y ? &uhs_info_h_apply2 : &uhs_info_h_apply,y ? 3 : 2,fn,x,y);
 }
 
@@ -963,6 +973,11 @@ W uhs_eval(UhsRT *rt, W v) {
   UhsFrame *s = &rt->pending;
   size_t base = s->count;
   if (UHS_ISIMM(v)) return v;
+  /* A value already in WHNF cannot allocate or need an update frame. */
+  if (v) {
+    unsigned tag = uhs_info_at((W *)v)->tag;
+    if (tag != TAG_THUNK && tag != TAG_IND && tag != TAG_BH) return v;
+  }
   uhs_push_root(rt, &root, &v);
   for (;;) {
     W *node;
@@ -1131,6 +1146,65 @@ W uhs_call_known(UhsRT *rt, W fn, int argc) {
     result = uhs_apply(rt, next, arg);
   }
   return result;
+}
+
+/* An indirect call still knows how many arguments the caller supplied.
+   Inspect the closure once. If it is saturated, transfer the entire vector
+   without building the chain of intermediate partial applications. */
+W uhs_apply_many(UhsRT *rt, W fn, int argc, int tail) {
+  if (argc < 2 || argc > UHS_MAX_AR) uhs_die("bad indirect argument count");
+  /* An evaluated function-valued thunk is common in higher-order loops.
+     Follow completed updates without entering the evaluator or touching ar. */
+  while (fn && UHS_ISPTR(fn) && uhs_info_at((W *)fn)->tag == TAG_IND) {
+    W next = ((W *)fn)[1];
+    if (next == fn) uhs_die("self-referential indirection");
+    fn = next;
+  }
+  W fun = fn;
+  int held = 0;
+  if (fn && UHS_ISPTR(fn)) {
+    UhsInfo *info = uhs_info_at((W *)fn);
+    if (info->tag == TAG_PAP) {
+      held = info->arity;
+      fun = ((W *)fn)[1];
+      info = uhs_info_at((W *)fun);
+    }
+    int total = held + argc;
+    if (info->tag == TAG_FUN && total <= info->arity && total <= UHS_MAX_AR) {
+      if (held) {
+        memmove(rt->ar+held,rt->ar,(size_t)argc*sizeof(W));
+        memcpy(rt->ar,((W *)fn)+2,(size_t)held*sizeof(W));
+      }
+      if (total == info->arity) {
+        if (!tail) return uhs_call_known(rt,fun,total);
+        rt->tail_fn = fun;
+        rt->tail_call = total;
+        return 0;
+      }
+      UhsRoot root;
+      uhs_push_root(rt,&root,&fun);
+      W *pap = (W *)uhs_alloc(rt,(size_t)total+2);
+      pap[0] = (W)&uhs_info_pap[total];
+      pap[1] = fun;
+      memcpy(pap+2,rt->ar,(size_t)total*sizeof(W));
+      uhs_pop_root(rt,&root);
+      return (W)pap;
+    }
+  }
+  /* Entering a thunk or applying an oversaturated prefix can clobber ar.
+     Protect the remaining values, leaving the final call in tail position. */
+  W saved[argc];
+  memcpy(saved,rt->ar,sizeof saved);
+  UhsFrame frame = {rt->frames,saved,(size_t)argc};
+  rt->frames = &frame;
+  for (int i = 0; i < argc-1; ++i) fn = uhs_apply(rt,fn,saved[i]);
+  W last = saved[argc-1];
+  rt->frames = frame.next;
+  if (!tail) return uhs_apply(rt,fn,last);
+  rt->tail_fn = fn;
+  rt->tail_arg = last;
+  rt->tail_call = 1;
+  return 0;
 }
 
 static W uhs_schedule(UhsRT *rt, W action);

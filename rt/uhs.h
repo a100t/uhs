@@ -155,6 +155,11 @@ typedef struct UhsRT {
   if (caps) memcpy(t+1, ((W *)node)+1, (caps)*sizeof(W)); \
   if (args) memcpy(t+1+(caps), argv, (args)*sizeof(W))
 #define UHS_RETURN(slot) do { rt->frames = frame.next; return t[slot]; } while (0)
+#define UHS_RECUR(first,n) do { \
+  memcpy(t+(first),rt->ar,(n)*sizeof(W)); \
+  memset(t+(first)+(n),0,sizeof t-((first)+(n))*sizeof(W)); \
+  goto recur; \
+} while (0)
 typedef W (*UhsCode)(UhsRT *, W, int, W *);
 
 /* The emitter supplies uhs_invoke and main; the runtime supplies these. */
@@ -182,6 +187,7 @@ int uhs_callback_string(int handle, const char *utf8);
    labels 1..999 are reserved for the builtin closures in rt.c. */
 W    uhs_eval(UhsRT *rt, W v);
 W    uhs_apply(UhsRT *rt, W fn, W arg);
+W    uhs_apply_many(UhsRT *rt, W fn, int argc, int tail); /* args in ar */
 W    uhs_defer(UhsRT *rt, W fn, W x, W y); /* y == 0: unary */
 W    uhs_call_known(UhsRT *rt, W fn, int argc); /* saturated, args in ar */
 W    uhs_perform_io(UhsRT *rt, W action);

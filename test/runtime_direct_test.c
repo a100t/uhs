@@ -13,6 +13,7 @@ static W f_even[1] = { (W)&i_even };
 static UhsInfo i_return_succ = { 1003, TAG_FUN, 0, 1, "test-return-succ" };
 static W f_return_succ[1] = { (W)&i_return_succ };
 static UhsInfo i_gc_thunk = { 1004, TAG_THUNK, 0, 0, "test-gc-thunk" };
+static UhsInfo i_gc_fun = { 1005, TAG_THUNK, 0, 0, "test-gc-function" };
 static UhsInfo i_pair = { 0, 7, 2, 2, "test-pair" };
 static UhsInfo i_false = { 0, 4, 0, 0, "False" };
 static UhsInfo i_true = { 0, 5, 0, 0, "True" };
@@ -46,6 +47,10 @@ W uhs_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
     case 1004:
       uhs_gc(rt);
       return UHS_MKINT(42);
+    case 1005:
+      uhs_gc(rt);
+      rt->ar[0] = rt->ar[1] = rt->ar[2] = 0;
+      return (W)f_sum3;
     default:
       uhs_die("bad generated label");
       return 0;
@@ -174,6 +179,26 @@ int main(int argc, char **argv) {
   check(as_int(rt, uhs_apply(rt, pap, UHS_MKINT(12))) == 42, "PAP saturation");
   value = apply2(rt, uhs_builtin("const"), uhs_builtin("id"), UHS_MKINT(0));
   check(as_int(rt, uhs_apply(rt, value, UHS_MKINT(9))) == 9, "repeated apply");
+
+  rt->ar[0] = UHS_MKINT(12);
+  rt->ar[1] = UHS_MKINT(20);
+  rt->ar[2] = UHS_MKINT(10);
+  size_t before = rt->alloced;
+  check(as_int(rt,uhs_apply_many(rt,(W)f_sum3,3,0)) == 42,"indirect saturated call");
+  check(before == rt->alloced,"saturated call allocated intermediate PAPs");
+  pap = uhs_apply_many(rt,(W)f_sum3,2,0);
+  check(uhs_info_at((W *)pap)->arity == 2,"batched partial application");
+  check(as_int(rt,uhs_apply(rt,pap,UHS_MKINT(10))) == 42,"batched PAP result");
+  pap = uhs_apply(rt,(W)f_sum3,UHS_MKINT(12));
+  rt->ar[0] = UHS_MKINT(20);
+  rt->ar[1] = UHS_MKINT(10);
+  check(as_int(rt,uhs_apply_many(rt,pap,2,0)) == 42,"batched PAP merge");
+  thunk = uhs_alloc(rt,2);
+  ((W *)thunk)[0] = (W)&i_gc_fun;
+  rt->ar[0] = UHS_MKINT(12);
+  rt->ar[1] = UHS_MKINT(20);
+  rt->ar[2] = UHS_MKINT(10);
+  check(as_int(rt,uhs_apply_many(rt,thunk,3,0)) == 42,"arguments survive GC and register clobber");
 
   thunk = uhs_alloc(rt, 2);
   ((W *)thunk)[0] = (W)&i_thunk;
