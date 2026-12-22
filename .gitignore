@@ -1,0 +1,21 @@
+# Local compilers, generated runtime module and test artifacts
+/bin/
+/test/bin/
+/test/differential/work/
+/test/differential/report.txt
+/.koka/
+/build
+/uhs
+/uhs-*
+*.exe
+*.o
+*.hi
+*.dyn_hi
+*.dyn_o
+*.uhs.c
+*.uhs.pp
+*.tmp
+__pycache__/
+*.pyc
+.env
+.env.*

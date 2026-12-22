@@ -1,0 +1,5 @@
+* text=auto eol=lf
+bootstrap/uhs.c linguist-generated=true
+rt/unicode.h linguist-generated=true
+*.input -text
+*.in -text
