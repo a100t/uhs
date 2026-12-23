@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,062,929-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,905,789-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 151 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 153 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,31 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Root slots shared across alternatives
+### Local liveness and short-circuit conditions
+
+After extraction, recursive let groups retain the bindings reachable from
+the body, including strict checks introduced by desugaring. `&&`, `||` and
+`not` in tests branch without allocating operand thunks. A final operand
+can inherit tail position. Guarded predicates can follow already updated
+arguments and call closed scalar reductions. A speculative local must be
+total or be needed before the first decision. `PredicateDemand` and
+`ShortCircuit` check skipped errors, lazy calls and strict dependencies.
+
+On identical compiler sources `test/profile.py` measured 14,008 vs 13,332
+entries and 80,624 vs 77,440 static root slots for `9133198` vs this build.
+Peak working set fell from 656.4 to 589.7 MiB, self-emission took 96.06
+vs 84.50 s, and the executable shrank from 4,725,760 to 4,630,016 bytes.
+
+All 16 local stress/workload outputs matched GHC 9.8.4 -O2. With seven
+samples and the prebuilt runtime, input 8 took 2.013 s vs GHC 2.120 s.
+An earlier development run went the other way (1.286 vs 1.247 s). Host
+load varied markedly. The larger change was allocation: 59,827,980 to
+1,316,877 managed cells on input 8 and 3,009,360 to 262,316 on `Threshold`.
+GHC was faster on `Threshold` (77 vs 109 ms), edit distance (68 vs 671 ms)
+and merge sort (72 vs 172 ms). Probe allocations are cumulative, measured
+separately from timings; the runtime's one-time build cost is excluded.
+
+### Root slots shared across alternatives (`9133198`)
 
 `Emit.disjoint` assigns mutually exclusive branches the same starting
 temporary slot. Scrutinees, captured variables and results that outlive a

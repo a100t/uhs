@@ -6,8 +6,8 @@ import Uhs.Index
 
 data Target = Target String Int (Names Int) Bool
 
--- The empty name denotes a self-call. A direct callee can jump back to
--- its entry but cannot call out or save a continuation on the RTS stack.
+-- The empty name denotes a self-call. References to other workers must
+-- keep their unboxed entries reachable even with no remaining boxed uses.
 workerRefs :: IntBody -> [String]
 workerRefs (KReturn x) = refs x
 workerRefs (KLet _ x next) = refs x ++ workerRefs next
@@ -36,24 +36,42 @@ workerPlan known name params expr = case workerBody (Target name (length params)
              | "" `elem` workerRefs body && scalarLeaf body -> Just (False,body)
   _ -> Nothing
 
--- Predicate results are bits only inside the worker. Accept tail calls,
--- never recursive results in numeric expressions. An executed comparison
--- can use the checked runtime division even without a nonzero proof, but
--- only after the entry has verified every input is already a value. Let
--- bindings and loop arguments still require total operations.
-predicatePlan :: String -> [String] -> Expr -> Maybe Entry
-predicatePlan name params expr = case workerBody (Target name (length params) Vacant True) params expr of
-  Right body | scalarLeaf body && safe body ->
-    if defined [] body && all (demanded body) [1..length params]
-      then Just (Replace (LWorker True body Nothing))
-      else if "" `elem` workerRefs body then Just (Guarded True body) else Nothing
+-- A guarded predicate starts only on evaluated arguments. Its local
+-- arithmetic may be speculative, but a call or division with no nonzero
+-- proof must be demanded before any branch can bypass it. The next
+-- iteration's arguments must themselves be total and free of calls.
+predicatePlan :: Names Int -> String -> [String] -> Expr -> Maybe Entry
+predicatePlan known name params expr = case workerBody (Target name (length params) known True) params expr of
+  Right body | not (safe body) -> Nothing
+             | scalarLeaf body && strict body && defined [] body &&
+               all (demanded body) [1..length params] -> Just (Replace (LWorker True body Nothing))
+             | "" `elem` workerRefs body -> Just (Guarded True body)
   _ -> Nothing
   where
-    safe (KReturn (KCall xs)) = all (valid []) xs
+    strict (KLet i _ rest) = demanded rest i && strict rest
+    strict (KIf _ _ _ t f) = strict t && strict f
+    strict _ = True
+    total x = null (refs x) && valid [] x
+    safe (KReturn (KCall xs)) = all total xs
     safe (KReturn (KLit n)) = n == 0 || n == 1
     safe (KReturn _) = False
-    safe (KIf _ _ _ t f) = safe t && safe f
-    safe (KLet _ x next) = valid [] x && safe next
+    safe (KIf _ a b t f) = noSelf a && noSelf b && safe t && safe f
+    safe (KLet i x next) = (total x || (noSelf x && needed [i] next)) && safe next
+    -- Propagate the set of slots that would demand this value. Walk the
+    -- continuation once, even if many subsequent lets depend on it.
+    needed slots (KLet j x rest)
+      | first slots x = needed (j:slots) rest
+      | otherwise = total x && needed slots rest
+    needed slots (KIf _ a b _ _) = pair slots a b
+    needed _ _ = False
+    pair slots a b = first slots a || (total a && first slots b)
+    first slots (KSlot j) = j `elem` slots
+    first slots (KBin _ a b) = pair slots a b
+    first slots (KSelect _ a b _ _) = pair slots a b
+    first _ _ = False
+
+noSelf :: IntTerm -> Bool
+noSelf x = not ("" `elem` refs x)
 
 -- Slot numbers refer to immutable values within one worker iteration.
 -- An equation that failed a zero pattern supplies the same fact as an
@@ -167,6 +185,19 @@ workerBody target params (Match scruts clauses) = do
 workerBody _ _ _ = Left ()
 
 lowerTest :: Target -> [(String,Int)] -> Expr -> Either () IntBody -> Either () IntBody -> Either () IntBody
+lowerTest target env (App (Var "not") g) yes no = lowerTest target env g no yes
+lowerTest target env (App (App (Var op) a) b) yes no | op == "&&" || op == "||" = do
+  -- Use conditional expressions for the operands, not copies of the
+  -- continuations. The right operand must stay inside the selected arm.
+  let bit n = Right (KReturn (KLit n))
+  right <- lowerTest target env b (bit 1) (bit 0) >>= selection
+  let more = Right (KReturn right)
+  left <- if op == "&&" then lowerTest target env a more (bit 0)
+                        else lowerTest target env a (bit 1) more
+  x <- selection left
+  t <- yes
+  f <- no
+  pure (KIf "/=" x (KLit 0) t f)
 lowerTest target env (App (App (Var op) a) b) yes no
   | op `elem` ["==","/=","<","<=",">",">="] = do
     x <- lowerTerm target env a
@@ -176,10 +207,16 @@ lowerTest target env (App (App (Var op) a) b) yes no
     pure (KIf op x y t f)
 lowerTest _ _ _ _ _ = Left ()
 
+selection :: IntBody -> Either () IntTerm
+selection (KIf op x y (KReturn t) (KReturn f)) | all noSelf [x,y,t,f] = Right (KSelect op x y t f)
+selection _ = Left ()
+
 lowerBody :: Target -> [(String,Int)] -> Expr -> Either () IntBody
 lowerBody target@(Target _ _ _ predicate) env expr = case expr of
   Var "True" | predicate -> yes
   Var "False" | predicate -> no
+  App (App (Var "&&") a) b | predicate -> lowerTest target env a (lowerBody target env b) no
+  App (App (Var "||") a) b | predicate -> lowerTest target env a yes (lowerBody target env b)
   App (App (Var op) _) _ | predicate && op `elem` ["==","/=","<","<=",">",">="] ->
     lowerTest target env expr yes no
   Match [g] [Clause [PCon "True" []] (Body yes),Clause [PCon "False" []] (Body no)] ->
@@ -199,7 +236,7 @@ lowerBody target@(Target _ _ _ predicate) env expr = case expr of
       value <- lowerTerm target env rhs
       let slot = length env + 1
       body <- lowerBody target ((n,slot):env) (if null rest then next else Let rest next)
-      if strict || (demanded body slot && not ("" `elem` refs value))
+      if predicate || strict || (demanded body slot && noSelf value)
         then pure (KLet slot value body) else Left ()
 
 lowerTerm :: Target -> [(String,Int)] -> Expr -> Either () IntTerm
@@ -217,16 +254,13 @@ lowerTerm target@(Target self arity known _) env = term
     -- needs statement-level code (in particular, a recursive continuation).
     term (Match [g] [Clause [PCon "True" []] (Body a),Clause [PCon "False" []] (Body b)]) = do
       choice <- lowerTest target env g (fmap KReturn (term a)) (fmap KReturn (term b))
-      case choice of
-        KIf op x y (KReturn t) (KReturn f) | all simple [x,y,t,f] -> Right (KSelect op x y t f)
-        _ -> Left ()
+      selection choice
     term e = call e []
-    simple x = not ("" `elem` refs x)
     call (App f a) args = call f (a:args)
     call (Var name) args | name == self && length args == arity = fmap KCall (mapM term args)
     call (Var name) args | Just n <- findName name known, n == length args = do
       xs <- mapM term args
-      if all simple xs then Right (KDirect name xs) else Left ()
+      if all noSelf xs then Right (KDirect name xs) else Left ()
     call _ _ = Left ()
 
 -- An unboxed loop with a unit-stride counter and an affine accumulator

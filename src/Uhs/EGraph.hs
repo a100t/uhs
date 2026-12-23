@@ -31,13 +31,16 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
     strip e = e
     -- Resolve terminal workers before admitting calls to them. Reuse the
     -- *selected* entry: fusion and affine alternatives have different ABIs.
-    terminals = indexNames [(n,(length args,entry)) | Bind n rhs@(Lam _ _) <- optimized,
+    standalone = [(n,length args,entry,w) | Bind n rhs@(Lam _ _) <- optimized,
       Just sig <- [findName n types],intFunctionArity sig > 0,
-      (args,body) <- [lambdaSpine rhs],Just entry@(Replace (LWorker False w Nothing)) <- [choose Vacant n args body],
-      scalarLeaf w]
-    known = indexNames [(n,k) | Bind n _ <- optimized,Just (k,_) <- [findName n terminals]]
+      (args,body) <- [lambdaSpine rhs],Just entry@(Replace (LWorker False w Nothing)) <- [choose Vacant n args body]]
+    terminals = indexNames [(n,entry) | (n,_,entry,_) <- standalone]
+    known = indexNames [(n,k) | (n,k,_,w) <- standalone,scalarLeaf w]
+    -- Guarded tests may call a self-contained reduction as well. These
+    -- entries cannot call out to the caller or introduce a native cycle.
+    tests = indexNames [(n,k) | (n,k,_,_) <- standalone]
     select n args body = case findName n terminals of
-      Just (_,entry) -> Just entry
+      Just entry -> Just entry
       Nothing -> choose known n args body
     choose calls n args body =
       let original = maybe body id (findName n originals)
@@ -55,7 +58,7 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
             [Choice 8 (Just (Replace (LKernel kinds code))) | single, Just (kinds,code) <- [findName n plans]] ++
             [Choice 6 (Just (Replace (LWorker False w Nothing))) | (True,w) <- workers] ++
             [Choice 10 (Just (Guarded False w)) | (False,w) <- workers] ++
-            [Choice 7 (Just entry) | Just s <- [sig],sameType s predicate,Just entry <- [predicatePlan n args body]] ++
+            [Choice 7 (Just entry) | Just s <- [sig],sameType s predicate,Just entry <- [predicatePlan tests n args body]] ++
             [Choice 1 (Just (Replace e)) | arity == 2,(True,w) <- workers,Just e <- [affineLoop w]] ++
             [Choice 3 (Just (Replace e)) | arity == 1,Just source <- [findName n originals],Just e <- [fused source]] ++
             [Choice 12 (Just (Checked w)) | Just s <- [sig],sameType s exact,Just w <- [selectExact n args body]]
@@ -245,7 +248,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
             share n (App m _) | n `elem` map fst spans = App m (call "enumFromTo" (Var (lower n)) (Var (upper n)))
             share _ rhs = rhs
             scope = spans ++ facts ++ env
-        in Let [Bind n (opt scope (share n rhs)) | Bind n rhs <- bounds ++ bs] (opt scope body)
+        in liveLet [Bind n (opt scope (share n rhs)) | Bind n rhs <- bounds ++ bs] (opt scope body)
       Match [p] cs@(Clause [PCon _ _] _:_) ->
         let input = opt env p
             rows = map (clause env) cs

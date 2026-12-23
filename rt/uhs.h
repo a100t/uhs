@@ -319,6 +319,14 @@ static inline uint64_t uhs_sum_poly(uint64_t lo, uint64_t hi,
   return n*((a*lo+b)*lo+c) + t*(2*a*lo+b) + a*squares;
 }
 
+/* A previous iteration may have updated a shared input in place. Inspect
+   completed indirections only, bounded even on a malformed cycle. */
+static inline int uhs_ready_int(W v) {
+  for (unsigned i = 0; i < 8 && v && UHS_ISPTR(v) && uhs_info_at((W *)v)->tag == TAG_IND; ++i)
+    v = ((W *)v)[1];
+  return (v & 3) == 1 || uhs_is_int_value(v);
+}
+
 static inline uint64_t uhs_force_bits(UhsRT *rt, W v) {
   if ((v & 3) == 1) return (uint64_t)UHS_INTVAL(v);
   v = uhs_eval(rt, v);

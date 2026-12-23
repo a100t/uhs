@@ -319,7 +319,7 @@ emitWorker env lbl params predicate body fallback = case runPass (workerCode red
         -- Do not enter a thunk to find out if the scalar version applies.
         -- A tail jump can retry the test after a lazy first iteration.
         ((slow,result), ES slots _ _) <- runPass (emitIn True env (zip params vars) lazy) (ES (n+1) 0 (closureTable env))
-        let ready = concat ["uhs_is_int_value(" ++ temp i ++ ") && " | i <- vars]
+        let ready = concat ["uhs_ready_int(" ++ temp i ++ ") && " | i <- vars]
             fast = "recur: ;\nif (" ++ ready ++ "1) {\n" ++ entry ++ "UHS_RETURN(0);\n}\n"
         Right (worker ++ makeEntry lbl 0 n slots result (fast ++ slow))
   where
@@ -872,19 +872,36 @@ emitRightWithEnv _ env bindings failure done result (LTrial trial) = do
 -- Branch on the test once. Preserve the ordinary comparison path for
 -- structural values, characters, boxed numbers and unevaluated operands.
 emitTest :: ModEnv -> [(String,Int)] -> Int -> LExpr -> EM String
-emitTest env bs failure test = case test of
-  LVar "otherwise" -> pure ""
-  LVar "True" -> pure ""
+emitTest env bs = branch False
+  where
+    -- Fall through on the opposite polarity. At most one join label per
+    -- connector, even for alternating chains with large continuations.
+    branch sense label (LApp (LVar "not") x) = branch (not sense) label x
+    branch sense label (LApp (LApp (LVar op) a) b) | op == "&&" || op == "||" =
+      let stop = op == "||" in if stop == sense then do
+        (left,right) <- disjoint (branch sense label a) (branch sense label b)
+        pure (left ++ right)
+      else do
+        skip <- freshLabel
+        (left,right) <- disjoint (branch stop skip a) (branch sense label b)
+        pure (left ++ right ++ cLabel skip ++ ": ;\n")
+    branch sense label (LVar v) | v `elem` ["otherwise","True","False"] =
+      pure (if (v /= "False") == sense then "  goto " ++ cLabel label ++ ";\n" else "")
+    branch sense label e = do
+      (code,test) <- condition env bs e
+      pure (code ++ "  if (" ++ (if sense then "" else "!") ++ test ++ ") goto " ++ cLabel label ++ ";\n")
+
+condition :: ModEnv -> [(String,Int)] -> LExpr -> EM (String,String)
+condition env bs test = case test of
   LApp (LApp (LVar op) a) b | op `elem` ["==","/=","<",">","<=",">="],
     Just (fn,_) <- lookup op fastBuiltins -> do
       (left,x) <- emitExpr env bs a
       (right,y) <- emitExpr env bs b
       let cmp = if op == "/=" then "!=" else op
-      pure (left ++ right ++ jump ("UHS_TEST(" ++ cmp ++ "," ++ fn ++ "," ++ temp x ++ "," ++ temp y ++ ")"))
+      pure (left ++ right,"UHS_TEST(" ++ cmp ++ "," ++ fn ++ "," ++ temp x ++ "," ++ temp y ++ ")")
   _ -> do
     (code,x) <- emitExpr env bs test
-    pure (code ++ jump ("uhs_expect_bool(rt," ++ temp x ++ ")"))
-  where jump condition = "  if (!" ++ condition ++ ") goto " ++ cLabel failure ++ ";\n"
+    pure (code,"uhs_expect_bool(rt," ++ temp x ++ ")")
 
 emitGuards :: Bool -> ModEnv -> [(String, Int)] -> Int -> Int -> Int -> [(LExpr, LExpr)] -> EM String
 emitGuards _ _ _ failure _ _ [] = pure ("  goto " ++ cLabel failure ++ ";\n")

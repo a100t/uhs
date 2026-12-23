@@ -6,7 +6,7 @@
 
 module Uhs.Core
   ( Literal(..), Expr(..), Bind(..), Clause(..), Right(..), Pattern(..)
-  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, freeVarsExpr, lambdaSpine
+  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, liveLet, freeVarsExpr, lambdaSpine
   , LModule(..), LClosure(..), LKind(..), LExpr(..), LBind(..), LClause(..)
   , LRight(..), IntTerm(..), IntBody(..), Entry(..), NativeType(..), foreignClosures, closureConvert, closureConvertWith
   ) where
@@ -55,25 +55,42 @@ data CoreModule = CoreModule [Bind] [ConInfo]
 -- the complete constructor table: pattern-only tags must stay stable.
 liveProgram :: String -> CoreModule -> CoreModule
 liveProgram root (CoreModule binds constructors) =
-  CoreModule [b | (i,b) <- numbered,atId False i live] constructors
+  CoreModule (reachable [root] binds) constructors
+
+-- Apply the same dependency closure to a recursive let after extraction.
+-- Strict pattern bindings are reachable through makeLet's explicit seq.
+-- Stop walking a body as soon as every binder is accounted for.
+liveLet :: [Bind] -> Expr -> Expr
+liveLet [b@(Bind n@('\0':_) _)] body = if n `elem` refs body [] then Let [b] body else body
+liveLet bs body | any (\(Bind n _) -> take 1 n /= "\0") bs = Let bs body
+liveLet bs body = case reachable (refs body []) bs of
+  [] -> body
+  kept -> Let kept body
+
+reachable :: [String] -> [Bind] -> [Bind]
+reachable roots binds = [b | (i,b) <- numbered,atId False i live]
   where
     numbered = zip [1..] binds
     defs = indexNames [(n,(i,e)) | (i,Bind n e) <- numbered]
-    live = visit Vacant [root]
-    visit seen [] = seen
-    visit seen (n:rest) = case findName n defs of
-      Just (i,e) | not (atId False i seen) -> visit (putId i True seen) (refs e rest)
-      _ -> visit seen rest
-    refs (Var n@('\0':_)) more = n:more
-    refs (App f x) more = refs f (refs x more)
-    refs (Lam _ body) more = refs body more
-    refs (Let bs body) more = foldr (\(Bind _ e) -> refs e) (refs body more) bs
-    refs (Match xs rows) more = foldr refs (foldr clause more rows) xs
-    refs (RunKernel args _) more = foldr refs more args
-    refs _ more = more
+    live = visit (length binds) Vacant roots
+    visit 0 seen _ = seen
+    visit _ seen [] = seen
+    visit left seen (n:rest) = case findName n defs of
+      Just (i,e) | not (atId False i seen) -> visit (left-1) (putId i True seen) (refs e rest)
+      _ -> visit left seen rest
+
+refs :: Expr -> [String] -> [String]
+refs (Var n@('\0':_)) more = n:more
+refs (App f x) more = refs f (refs x more)
+refs (Lam _ body) more = refs body more
+refs (Let bs body) more = foldr (\(Bind _ e) -> refs e) (refs body more) bs
+refs (RunKernel args _) more = foldr refs more args
+refs (Match xs rows) more = foldr refs (foldr clause more rows) xs
+  where
     clause (Clause _ (Body e)) more = refs e more
     clause (Clause _ (Trial e)) more = refs e more
     clause (Clause _ (Guards gs)) more = foldr (\(g,e) rest -> refs g (refs e rest)) more gs
+refs _ more = more
 
 -- Lifted, closure-converted IR ----------------------------------------------
 
@@ -670,6 +687,19 @@ convertExpr available expr = case expr of
     value <- convertForced available a
     next <- convertExpr available b
     pure (LStrict "\0seq" value next)
+  -- When a connective returns its right operand, transfer directly to
+  -- that expression. In particular a recursive call remains in tail position.
+  App (App (Var op) a) b | op == "&&" || op == "||" -> do
+    mode <- getDemand
+    case mode of
+      Nothing -> convertApp available expr []
+      Just _ -> do
+        test <- convertTest available a
+        next <- convertExpr available b
+        let arm tag result = LClause [PCon tag []] (LBody result)
+            yes = if op == "&&" then next else LVar "True"
+            no = if op == "||" then next else LVar "False"
+        pure (LMatch [test] [arm "True" yes,arm "False" no])
   App _ _ -> convertApp available expr []
   Lam _ _ -> do
     let captured = captures available expr
@@ -679,6 +709,10 @@ convertExpr available expr = case expr of
     addClosure (LClosure name LFun captured params body')
     pure (LMakeClosure name captured)
   Let binds body -> convertLet available binds body
+  Match [test] rows@[Clause [PCon "True" []] (Body _),Clause [PCon "False" []] (Body _)] -> do
+    condition <- convertTest available test
+    arms <- mapM (convertClause available) rows
+    pure (LMatch [condition] arms)
   -- A variable or wildcard in the first clause may never demand the
   -- scrutinee. Keep it shared if subsequent guarded clauses need it.
   Match [x] clauses@(Clause [pat] _ : _) | irrefutable pat -> do
@@ -733,6 +767,16 @@ convertForced available e = do
       Just scalar -> pure scalar
       Nothing -> convertExpr available e
     _ -> convertExpr available e
+
+-- Only emitTest consumes these spines. Its jumps guard the right operand,
+-- so neither operand needs to be captured by a temporary argument thunk.
+convertTest :: [String] -> Expr -> C LExpr
+convertTest available (App (App (Var op) x) y) | op == "&&" || op == "||" = do
+  a <- convertTest available x
+  b <- convertTest available y
+  pure (LApp (LApp (LVar op) a) b)
+convertTest available (App (Var "not") x) = fmap (LApp (LVar "not")) (convertTest available x)
+convertTest available e = convertForced available e
 
 -- Allocate argument thunks together so a saturated call still has a visible
 -- application spine. A proved first demand can consume a scalar producer
@@ -851,7 +895,7 @@ convertRight available (Guards guards) = do
   pure (LGuards guards')
   where
     convertGuard (guard, expr) = do
-      guard' <- convertForced available guard
+      guard' <- convertTest available guard
       expr' <- convertExpr available expr
       pure (guard', expr')
 
