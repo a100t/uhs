@@ -547,6 +547,7 @@ emitIn tail env bindings expr = case expr of
     value <- resolveName env bindings root
     result <- freshTemp
     pure ("  " ++ temp result ++ " = uhs_project(rt," ++ value ++ ",\"" ++ path ++ "\");\n",result)
+  LDelay f args | Just lbl <- packed env f args -> emitPacked env bindings lbl args
   LDelay f args -> do
     result <- freshTemp
     let operand (LVar n) = resolveName env bindings n
@@ -694,7 +695,23 @@ indirect bs target args@(_:_:_) | length args <= 128 = case target of
   _ -> Nothing
 indirect _ _ _ = Nothing
 
+-- A saturated constructor with no strict fields is already in WHNF. A
+-- deferred application of it would add both a thunk and a later update.
+-- Keep the register path for wide data to bound the generated C expression.
+packed :: ModEnv -> String -> [LExpr] -> Maybe Int
+packed env name args = case findName name (constructorTable env) of
+  Just (lbl,ConInfo _ _ n mask) | n > 0 && n <= 8 && n == length args && all (==0) mask -> Just lbl
+  _ -> Nothing
+
+emitPacked :: ModEnv -> [(String,Int)] -> Int -> [LExpr] -> EM (String,Int)
+emitPacked env bs lbl args = do
+  parts <- mapM (emitExpr env bs) args
+  result <- freshTemp
+  let fields = concat [',':temp slot | (_,slot) <- parts]
+  pure (concatMap fst parts ++ "  UHS_PACK(" ++ show result ++ "," ++ show lbl ++ fields ++ ");\n",result)
+
 emitRegistered :: Bool -> ModEnv -> [(String,Int)] -> String -> [LExpr] -> EM (String,Int)
+emitRegistered _ env bs name args | Just lbl <- packed env name args = emitPacked env bs lbl args
 emitRegistered tail env bindings name args = do
   target <- resolveName env bindings name
   code <- arguments env bindings args
@@ -841,8 +858,16 @@ emitMatch tail env bindings scruts clauses = do
   result <- freshTemp
   scrutResults <- mapM (emitExpr env bindings) scruts
   done <- freshLabel
-  clauseCode <- emitClauses bindings result done (map snd scrutResults) clauses
-  pure (concatMap fst scrutResults ++ clauseCode ++ cLabel done ++ ": ;\n", result)
+  -- Only the leading constructor column is unconditionally demanded.
+  -- Share its tag across rows, including after a failed nested test or
+  -- guard. Never save a pointer into the moving heap in a C local.
+  let (setup,inputs) = case (map (matchInput . snd) scrutResults,clauses) of
+        ((slot,test):xs,LClause (PCon _ _:_) _ : LClause (PCon _ _:_) _ : _) ->
+          let tag = "tag" ++ show done
+          in ("  const int " ++ tag ++ "=" ++ test ++ ";\n",(slot,tag):xs)
+        (xs,_) -> ("",xs)
+  clauseCode <- emitClauses bindings result done inputs clauses
+  pure (concatMap fst scrutResults ++ setup ++ clauseCode ++ cLabel done ++ ": ;\n", result)
   where
     emitClauses _ _ _ _ [] =
       pure "  uhs_die(\"non-exhaustive patterns\");\n"
@@ -852,7 +877,10 @@ emitMatch tail env bindings scruts clauses = do
         (emitClauses bs result done scrutTemps rest)
       pure (thisCode ++ cLabel failure ++ ": ;\n" ++ restCode)
 
-emitClause :: Bool -> ModEnv -> [(String, Int)] -> [Int] -> Int -> Int -> Int
+matchInput :: Int -> (Int,String)
+matchInput i = (i,"uhs_match_tag(rt,&" ++ temp i ++ ")")
+
+emitClause :: Bool -> ModEnv -> [(String, Int)] -> [(Int,String)] -> Int -> Int -> Int
            -> LClause -> EM String
 emitClause tail env bindings scrutTemps failure done result (LClause pats right) =
   if length pats /= length scrutTemps
@@ -927,14 +955,14 @@ emitGuards tail env bindings failure done result ((guard, body) : rest) = do
 
 -- Pattern emission -----------------------------------------------------------
 
-emitPattern :: ModEnv -> [(String, Int)] -> Int -> Int -> Pattern
+emitPattern :: ModEnv -> [(String, Int)] -> (Int,String) -> Int -> Pattern
             -> EM (String, [(String, Int)])
-emitPattern env bindings scrut failure pat = case pat of
+emitPattern env bindings input@(scrut,test) failure pat = case pat of
   PWild -> pure ("", bindings)
   PVar name -> pure ("", (name, scrut) : bindings)
-  PAs name sub -> emitPattern env ((name, scrut) : bindings) scrut failure sub
+  PAs name sub -> emitPattern env ((name, scrut) : bindings) input failure sub
   PForce sub -> do
-    (code,bs) <- emitPattern env bindings scrut failure sub
+    (code,bs) <- emitPattern env bindings input failure sub
     pure ("  " ++ temp scrut ++ " = uhs_eval(rt, " ++ temp scrut ++ ");\n" ++ code,bs)
   PDelayed _ _ -> abort "backend: unresolved lazy pattern"
   PLit literal -> pure (literalCheck scrut failure literal, bindings)
@@ -943,10 +971,7 @@ emitPattern env bindings scrut failure pat = case pat of
     if length subpats /= arity
       then abort ("backend: constructor pattern arity mismatch for '" ++ name ++ "'")
       else do
-        let check = "  " ++ temp scrut ++ " = uhs_eval(rt, " ++ temp scrut ++ ");\n"
-              ++ "  if (UHS_ISIMM(" ++ temp scrut ++ ") || uhs_info_at((W *)"
-              ++ temp scrut ++ ")->tag != " ++ show tag ++ ") goto "
-              ++ cLabel failure ++ ";\n"
+        let check = "  if (" ++ test ++ "!=" ++ show tag ++ ") goto " ++ cLabel failure ++ ";\n"
         (fieldsCode, bindings') <- emitFields bindings 0 subpats
         pure (check ++ fieldsCode, bindings')
   where
@@ -954,7 +979,7 @@ emitPattern env bindings scrut failure pat = case pat of
     emitFields bs index (PWild : rest) = emitFields bs (index + 1) rest
     emitFields bs index (sub : rest) = do
       field <- freshTemp
-      (code, bs') <- emitPattern env bs field failure sub
+      (code, bs') <- emitPattern env bs (matchInput field) failure sub
       (moreCode, bs'') <- emitFields bs' (index + 1) rest
       pure ("  " ++ temp field ++ " = ((W *)" ++ temp scrut ++ ")["
         ++ show (index + 1) ++ "];\n" ++ code ++ moreCode, bs'')

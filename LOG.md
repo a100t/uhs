@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,943,090-byte
+The previous-seed bootstrap and `./build verify` reproduced the 5,981,816-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 154 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 155 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,29 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Demand through local bindings
+### Lazy data and constructor tests
+
+`UHS_PACK` allocates small, saturated, fully lazy constructors from rooted
+frame slots. The fields are read **after** allocation in case GC moved
+them. Demand analysis permits up to two layers of small products when
+passing arguments. Strict fields and partial applications retain their
+ordinary path. A leading constructor test can share an integer tag across
+rows; field addresses still come from the rooted scrutinee after a guard.
+`PackedData` exercises these paths under moving GC.
+
+On the same Haskell sources, `757db1a` emitted 7,007,140 bytes of module C
+in 13,450 entries, compared with 5,997,749 bytes in 12,983 entries here.
+Self-emission peak working set fell from 592.3 to 570.9 MiB. The single
+timings went the other way (69.39 vs 84.78 s); load varied. The compiler
+is 4,635,136 bytes with 11,236 Haskell lines.
+
+All nine selected split-runtime programs matched GHC. `Packets` at `z`
+fell from 253,774 cells / 6,129,592 bytes to 126,894 / 2,772,152, though
+peak live bytes observed at collection rose from 1,829,504 to 2,097,064.
+The seven-run median was 57 ms vs GHC 73 ms. Edit distance (334 vs 79 ms),
+merge sort (262 vs 109 ms) and input 8 (1.69 vs 1.52 s) were slower.
+
+### Demand through local bindings (`757db1a`)
 
 `Demand.prerequisite` follows a forced binding to the first value it needs
 in a recursive group of at most eight bindings. It stops on cycles and

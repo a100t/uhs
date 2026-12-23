@@ -6,7 +6,7 @@
 
 module Uhs.Core
   ( Literal(..), Expr(..), Bind(..), Clause(..), Right(..), Pattern(..)
-  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, liveLet, freeVarsExpr, lambdaSpine, Demand
+  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, liveLet, freeVarsExpr, lambdaSpine, Demand(..)
   , LModule(..), LClosure(..), LKind(..), LExpr(..), LBind(..), LClause(..)
   , LRight(..), IntTerm(..), IntBody(..), Entry(..), NativeType(..), foreignClosures, closureConvert, closureConvertWith
   ) where
@@ -569,7 +569,7 @@ constructorShape (A.HsRecConDecl _ name fields) = (name, map snd fields)
 -- Closure conversion state --------------------------------------------------
 
 type C a = Pass CState a
-type Demand = (String -> Int -> Int, [Bind] -> Expr -> Maybe (String,Expr))
+data Demand = Demand (String -> Int -> Int) ([Bind] -> Expr -> Maybe (String,Expr)) (Expr -> Bool)
 type Selector = String -> [String] -> Expr -> Maybe Entry
 data CState = CState Int [LClosure] (Maybe Demand) Selector
 
@@ -708,7 +708,7 @@ convertExpr available expr = case expr of
   Let binds body -> do
     demand <- getDemand
     case demand of
-      Just (_,pick) | Just (n,rhs) <- pick binds body -> forceLocal available binds body n rhs
+      Just (Demand _ pick _) | Just (n,rhs) <- pick binds body -> forceLocal available binds body n rhs
       _ -> convertLet available binds body
   Match [test] rows@[Clause [PCon "True" []] (Body _),Clause [PCon "False" []] (Body _)] -> do
     condition <- convertTest available test
@@ -810,7 +810,7 @@ convertApp available f args = do
     (Just _,x:xs) | Just fun <- projection (App f x) [] -> apply fun (-1) xs
     _ -> do
       fun <- convertExpr available f
-      let first = case (demand,f) of { (Just (d,_),Var n) -> d n (length args); _ -> -1 }
+      let first = case (demand,f) of { (Just (Demand d _ _),Var n) -> d n (length args); _ -> -1 }
       apply fun first args
   where
     apply fun first xs = do
@@ -821,8 +821,8 @@ convertApp available f args = do
     argument first (i,e) | i == first, Just x <- scalarRegion e = pure ([],x)
     argument _ (_,e) = convertArgument available e
 
--- Function and constructor arguments are call-by-need.  Variables, literals,
--- and lambdas are already values; every other argument gets a shared thunk.
+-- Function and constructor arguments are call-by-need. Variables, literals,
+-- lambdas and small products with entirely lazy fields can be passed directly.
 -- Besides preserving laziness, this is what makes recursive data definitions
 -- such as `repeat x = x : repeat x` terminate when only a prefix is demanded.
 convertArgument :: [String] -> Expr -> C ([LBind], LExpr)
@@ -833,12 +833,16 @@ convertArgument available expr = case expr of
   App (Var f) x | small x -> delay f [x]
   App (App (Var f) x) y | f /= "seq" && small x && small y -> delay f [x,y]
   _ -> do
-    let captured = captures available expr
-    closureName <- freshClosureName
-    body' <- convertExpr captured expr
-    addClosure (LClosure closureName LThunk captured [] body')
-    let binder = closureName ++ "_arg"
-    pure ([LBind binder closureName LThunk captured], LVar binder)
+    mode <- getDemand
+    case mode of
+      Just (Demand _ _ ready) | ready expr -> direct
+      _ -> do
+        let captured = captures available expr
+        closureName <- freshClosureName
+        body' <- convertExpr captured expr
+        addClosure (LClosure closureName LThunk captured [] body')
+        let binder = closureName ++ "_arg"
+        pure ([LBind binder closureName LThunk captured], LVar binder)
   where
     small (Var _) = True
     small (Lit (LInt n)) = n >= -536870912 && n < 536870912

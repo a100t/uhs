@@ -9,8 +9,21 @@ import Uhs.Index
 type Summary = (Int,Int)
 
 demands :: CoreModule -> Demand
-demands (CoreModule bindings _) = (lookupCall table,prerequisite table)
+demands (CoreModule bindings cons) = Demand (lookupCall table) (prerequisite table) (value 2)
   where
+    -- Bound speculative allocation, including unused arguments. Only
+    -- construct up to two layers, never forcing a field or following a
+    -- variable into its definition (which could be an infinite structure).
+    lazyData = indexNames [(n,k) | ConInfo n _ k mask <- cons,k > 0,k <= 4,all (==0) mask]
+    value _ (Var _) = True
+    value _ (Lit (LInt _)) = True
+    value _ (Lit (LChar _)) = True
+    value depth e@(App _ _) | depth > 0 = spine e []
+      where
+        spine (App f x) xs | length xs < 4 = spine f (x:xs)
+        spine (Var f) xs = findName f lazyData == Just (length xs) && all (value (depth-1)) xs
+        spine _ _ = False
+    value _ _ = False
     -- Include local functions. Renaming gives a local binder the same
     -- identity in its own recursive calls and all calls from its scope.
     functions = concatMap collect bindings

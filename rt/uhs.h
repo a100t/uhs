@@ -194,6 +194,14 @@ W    uhs_perform_io(UhsRT *rt, W action);
 W    uhs_builtin(const char *name); /* static builtin closure/value, 0 if unknown */
 W    uhs_invoke(UhsRT *rt, int label, W node, int argc, W *argv);
 
+/* The slot belongs to the caller's frame. A tag survives collection;
+   reload the node from the frame before reading a field. */
+static inline int uhs_match_tag(UhsRT *rt, W *slot) {
+  W v = uhs_eval(rt,*slot);
+  *slot = v;
+  return UHS_ISIMM(v) ? -1 : (int)uhs_info_at((W *)v)->tag;
+}
+
 static inline int uhs_expect_bool(UhsRT *rt, W v) {
   v = uhs_eval(rt,v);
   if (v && UHS_ISPTR(v)) {
@@ -352,8 +360,18 @@ static inline int uhs_force_cint(UhsRT *rt, W v) {
   return (int)x;
 }
 
-/* Saturated construction and constructor PAPs share this path. The fields
-   are lazy; keep their slots registered until after the allocation. */
+/* The emitter passes only frame slots for a known, fully lazy constructor.
+   Allocate first: a collection can rewrite every slot in the field list.
+   No calls are allowed between allocation and publication. */
+#define UHS_PACK(dst,id,...) do { \
+  W *packed_ = (W *)uhs_alloc(rt,1 + d##id.size); \
+  const W fields_[] = { __VA_ARGS__ }; \
+  packed_[0] = (W)&d##id; \
+  memcpy(packed_+1,fields_,sizeof fields_); \
+  t[dst] = (W)packed_; \
+} while (0)
+
+/* Strict fields, wide constructors and constructor PAPs use this path. */
 static inline W uhs_construct(UhsRT *rt, UhsInfo *info, W *fields) {
   UhsFrame frame = {rt->frames, fields, info->size};
   W copy[info->size ? info->size : 1];

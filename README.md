@@ -57,7 +57,9 @@ Three rules explain much of the code:
   `Link.inferPass` repeats with those extra arguments and the same fresh-name
   supply, so callers and definitions agree.
 * Allocating can move every heap object. Generated C keeps live values in
-  `UHS_FRAME` slots. Runtime helpers root their locals before allocating.
+  `UHS_FRAME` slots. `UHS_PACK` reads those slots after allocating a node.
+  A pattern match can cache the constructor tag across guards, but must
+  reload the node from its slot before reading fields.
 
 ## Change the compiler
 
