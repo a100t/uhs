@@ -427,6 +427,10 @@ workerValue term = case term of
         expr = if op == "div" then "uhs_div_positive(" ++ x ++ "," ++ show m ++ ")"
                else "((uint64_t)(" ++ signed ++ (if op == "quot" then "/" else "%") ++ show m ++ "))"
     pure (code,expr)
+  KBin op a b | op == "min" || op == "max" -> do
+    (ca,x) <- workerValue a
+    (cb,y) <- workerValue b
+    pure (ca ++ cb,"uhs_extreme(" ++ x ++ "," ++ y ++ (if op == "max" then ",1)" else ",0)"))
   KBin op a b -> do
     (ca,x) <- workerValue a
     (cb,y) <- workerValue b
@@ -621,6 +625,15 @@ emitIn tail env bindings expr = case expr of
 -- Fill argument registers only after the last potentially allocating
 -- expression. In particular a nested call may reuse all of the registers.
 emitKnown :: Bool -> ModEnv -> [(String,Int)] -> String -> [LExpr] -> EM (String,Int)
+emitKnown _ env bs op [a,b] | op == "min" || op == "max" = do
+  (ca,x) <- emitExpr env bs a
+  (cb,y) <- emitExpr env bs b
+  result <- freshTemp
+  -- Comparing can move either value. Select the original (updated) slot
+  -- only afterwards, preserving ties, signed zero and unordered values.
+  let (yes,no) = if op == "min" then (x,y) else (y,x)
+  pure (ca ++ cb ++ "  " ++ temp result ++ "=UHS_TEST(<=,le," ++ temp x ++ "," ++ temp y ++ ") ? "
+        ++ temp yes ++ " : " ++ temp no ++ ";\n",result)
 emitKnown _ env bs "\0periodicSum" [f,LLit (LInt d),lo,hi] = do
   (a,x) <- emitExpr env bs lo
   (b,y) <- emitExpr env bs hi
@@ -979,6 +992,7 @@ fastBuiltins =
   , ("pokeDouble",("pokeDouble",2)), ("peekByte",("peekByte",1)), ("pokeByte",("pokeByte",2))
   , ("sqrt",("sqrt",1)), ("fromIntegral",("fromIntegral",1))
   , ("+", ("add",2)), ("-", ("sub",2)), ("*", ("mul",2)), ("==", ("eq",2))
+  , ("min", ("min",2)), ("max", ("max",2))
   , ("/=", ("ne",2)), ("<", ("lt",2)), (">", ("gt",2)), ("<=", ("le",2)), (">=", ("ge",2))
   , ("seq", ("seq",2)), ("++", ("append",2)), ("map", ("map",2)), ("filter", ("filter",2))
   , ("&&", ("and",2)), ("||", ("or",2)), ("quot", ("quot",2)), ("rem", ("rem",2))

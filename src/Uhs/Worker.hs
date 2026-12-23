@@ -96,7 +96,7 @@ valid facts (KCall xs) = all (valid facts) xs
 valid facts (KDirect _ xs) = all (valid facts) xs
 valid facts (KSelect op a b t f) = valid facts a && valid facts b && branch valid facts op a b t f
 valid facts (KBin op a b) = valid facts a && valid facts b &&
-  (op `elem` ["+","-","*"] || case b of
+  (op `elem` ["+","-","*","min","max"] || case b of
     KLit n -> n /= 0
     KSlot i -> i `elem` facts
     _ -> False)
@@ -246,7 +246,7 @@ lowerTerm target@(Target self arity known _) env = term
     term (Var name) = case lookup name env of
       Just i -> Right (KSlot i)
       Nothing -> Left ()
-    term (App (App (Var op) a) b) | op `elem` ["+","-","*","div","mod","quot","rem"] = do
+    term (App (App (Var op) a) b) | op `elem` ["+","-","*","div","mod","quot","rem","min","max"] = do
       x <- term a
       y <- term b
       pure (KBin op x y)

@@ -6,7 +6,7 @@
 
 module Uhs.Core
   ( Literal(..), Expr(..), Bind(..), Clause(..), Right(..), Pattern(..)
-  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, liveLet, freeVarsExpr, lambdaSpine
+  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, liveLet, freeVarsExpr, lambdaSpine, Demand
   , LModule(..), LClosure(..), LKind(..), LExpr(..), LBind(..), LClause(..)
   , LRight(..), IntTerm(..), IntBody(..), Entry(..), NativeType(..), foreignClosures, closureConvert, closureConvertWith
   ) where
@@ -569,7 +569,7 @@ constructorShape (A.HsRecConDecl _ name fields) = (name, map snd fields)
 -- Closure conversion state --------------------------------------------------
 
 type C a = Pass CState a
-type Demand = String -> Int -> Int
+type Demand = (String -> Int -> Int, [Bind] -> Expr -> Maybe (String,Expr))
 type Selector = String -> [String] -> Expr -> Maybe Entry
 data CState = CState Int [LClosure] (Maybe Demand) Selector
 
@@ -678,11 +678,8 @@ convertExpr available expr = case expr of
   -- bindings may use a peeled value; never split a recursive dependency.
   Let binds (App (App (Var "seq") (Var n)) body)
     | Just rhs <- lookup n [(v,e) | Bind v e <- binds],
-      not (any (`elem` map bindName binds) (freeVarsExpr rhs)) -> do
-      value <- convertForced available rhs
-      let rest = [b | b@(Bind v _) <- binds,v /= n]
-      next <- convertExpr (n:available) (if null rest then body else Let rest body)
-      pure (LStrict n value next)
+      not (any (`elem` map bindName binds) (freeVarsExpr rhs)) ->
+        forceLocal available binds body n rhs
   App (App (Var "seq") a) b -> do
     value <- convertForced available a
     next <- convertExpr available b
@@ -708,7 +705,11 @@ convertExpr available expr = case expr of
     body' <- convertExpr (params ++ captured) body
     addClosure (LClosure name LFun captured params body')
     pure (LMakeClosure name captured)
-  Let binds body -> convertLet available binds body
+  Let binds body -> do
+    demand <- getDemand
+    case demand of
+      Just (_,pick) | Just (n,rhs) <- pick binds body -> forceLocal available binds body n rhs
+      _ -> convertLet available binds body
   Match [test] rows@[Clause [PCon "True" []] (Body _),Clause [PCon "False" []] (Body _)] -> do
     condition <- convertTest available test
     arms <- mapM (convertClause available) rows
@@ -732,12 +733,19 @@ irrefutable (PAs _ p) = irrefutable p
 irrefutable (PDelayed _ _) = True
 irrefutable _ = False
 
+forceLocal :: [String] -> [Bind] -> Expr -> String -> Expr -> C LExpr
+forceLocal available binds body n rhs = do
+  value <- convertForced available rhs
+  let rest = [b | b@(Bind v _) <- binds,v /= n]
+  next <- convertExpr (n:available) (if null rest then body else Let rest body)
+  pure (LStrict n value next)
+
 -- A strict region ends at a call, binder, or potentially failing operation.
 -- The variable vector is in first-demand order. Repeated leaves share one
 -- unboxing, and intermediate results never become heap nodes. Tail calls
 -- into lazy arithmetic still use the runtime's pending-update stack.
 scalarRegion :: Expr -> Maybe LExpr
-scalarRegion e@(App (App (Var _) _) _) =
+scalarRegion e@(App (App (Var root) _) _) | root /= "min" && root /= "max" =
   let names = distinctNames (leaves e)
       slots = zip names [0..]
       leaves (Var n) = [n]
@@ -753,7 +761,9 @@ scalarRegion e@(App (App (Var _) _) _) =
         pure (KBin op a b)
       term _ = Nothing
       total op (Lit (LInt d)) | d > 0 && op `elem` ["quot","rem","div","mod"] = True
-      total op _ = op `elem` ["+","-","*"]
+      -- A surrounding machine arithmetic primitive fixes both operands
+      -- to Int. Without that context min/max must keep generic ordering.
+      total op _ = op `elem` ["+","-","*","min","max"]
   in case term e of
     Just tree | null (drop 32 names) -> Just (LScalar names tree)
     _ -> Nothing
@@ -762,8 +772,13 @@ scalarRegion _ = Nothing
 convertForced :: [String] -> Expr -> C LExpr
 convertForced available e = do
   demand <- getDemand
-  case demand of
-    Just _ -> case scalarRegion e of
+  case (demand,e) of
+    (Just _,App (App (Var op) a) b) | op == "min" || op == "max" -> do
+      left <- convertForced available a
+      right <- convertForced available b
+      name <- freshClosureName
+      pure (LStrict name left (LApp (LApp (LVar op) (LVar name)) right))
+    (Just _,_) -> case scalarRegion e of
       Just scalar -> pure scalar
       Nothing -> convertExpr available e
     _ -> convertExpr available e
@@ -795,7 +810,7 @@ convertApp available f args = do
     (Just _,x:xs) | Just fun <- projection (App f x) [] -> apply fun (-1) xs
     _ -> do
       fun <- convertExpr available f
-      let first = case (demand,f) of { (Just d,Var n) -> d n (length args); _ -> -1 }
+      let first = case (demand,f) of { (Just (d,_),Var n) -> d n (length args); _ -> -1 }
       apply fun first args
   where
     apply fun first xs = do

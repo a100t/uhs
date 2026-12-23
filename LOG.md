@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,905,789-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,943,090-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 153 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 154 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,27 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Local liveness and short-circuit conditions
+### Demand through local bindings
+
+`Demand.prerequisite` follows a forced binding to the first value it needs
+in a recursive group of at most eight bindings. It stops on cycles and
+only peels simple expressions. Scalar regions can include `min` and `max`
+where surrounding arithmetic fixes the type to Int. Generic saturated
+calls use the normal ordering test and select the original rooted operand.
+`DemandedLocals` checks lazy paths, exceptions, cycles, partial applications,
+shadowing and non-Int comparisons. Four additional 40-expression batches
+(seed 6417) passed the development matrix.
+
+All 16 stress/workload programs matched GHC. The largest change compared
+with `2e5c7ed` was `EditDistance`: 3,851,182 to 1,106,182 managed cells,
+123,211,368 to 44,155,368 allocated bytes and 60 to 21 collections. In
+the five-sample split-runtime run, edit distance, merge sort and threshold
+still lost to GHC (255/209/71 ms vs 74/73/58 ms). Input 8 ran in 1.186 s
+vs 1.299 s. Compilation timings varied widely, including a 60 s outlier
+on input 4. Self-emission measured 71.84 s and 592.1 MiB working set;
+the compiler was 4,654,592 bytes with 11,194 Haskell lines under `src`.
+
+### Local liveness and short-circuit conditions (`2e5c7ed`)
 
 After extraction, recursive let groups retain the bindings reachable from
 the body, including strict checks introduced by desugaring. `&&`, `||` and

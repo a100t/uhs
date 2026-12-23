@@ -8,8 +8,8 @@ import Uhs.Index
 
 type Summary = (Int,Int)
 
-demands :: CoreModule -> String -> Int -> Int
-demands (CoreModule bindings _) = lookupCall table
+demands :: CoreModule -> Demand
+demands (CoreModule bindings _) = (lookupCall table,prerequisite table)
   where
     -- Include local functions. Renaming gives a local binder the same
     -- identity in its own recursive calls and all calls from its scope.
@@ -33,9 +33,31 @@ demands (CoreModule bindings _) = lookupCall table
     row (Clause _ (Trial e)) = nested e
     row (Clause _ (Guards gs)) = concat [nested g ++ nested e | (g,e) <- gs]
 
+-- Follow first demands through a small recursive group, never across a
+-- cycle. Only bring primitive expressions into the current frame: arbitrary
+-- function calls can need the evaluator's stack of suspended updates.
+prerequisite :: Names Summary -> [Bind] -> Expr -> Maybe (String,Expr)
+prerequisite known bs body | null (drop 8 bs) = follow [] body
+  where
+    defs = [(n,e) | Bind n e <- bs]
+    follow seen e = do
+      n <- first known e
+      rhs <- lookup n defs
+      if n `elem` seen then Nothing
+        else if any (`elem` map fst defs) (freeVarsExpr rhs) then follow (n:seen) rhs
+        else if simple rhs then Just (n,rhs) else Nothing
+    simple (Var _) = True
+    simple (Lit _) = True
+    simple (App (App (Var op) x) y) = simple x && simple y &&
+      op `elem` ["+","-","*","min","max","==","/=","<",">","<=",">=","div","mod","quot","rem"]
+    simple (Match [g] [Clause [PCon "True" []] (Body t),Clause [PCon "False" []] (Body f)]) =
+      simple g && simple t && simple f
+    simple _ = False
+prerequisite _ _ _ = Nothing
+
 lookupCall :: Names Summary -> String -> Int -> Int
 lookupCall known name arity
-  | arity == 2 && name `elem` ["==","/=","<",">","<=",">=","div","mod","quot","rem","seq","&&","||"] = 0
+  | arity == 2 && name `elem` ["==","/=","<",">","<=",">=","min","max","div","mod","quot","rem","seq","&&","||"] = 0
   | arity == 1 && name `elem` ["not","head","tail","null","fst","snd","length","reverse"] = 0
   | otherwise = case findName name known of
       Just (n,i) | arity == n -> i

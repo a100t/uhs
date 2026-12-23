@@ -237,6 +237,10 @@ static inline int64_t uhs_bits_to_i64(uint64_t u) {
   return i;
 }
 
+static inline uint64_t uhs_extreme(uint64_t a, uint64_t b, int largest) {
+  return (uhs_bits_to_i64(a) <= uhs_bits_to_i64(b)) == largest ? b : a;
+}
+
 /* Exact Integer fast path. Failure asks the caller to retry in the full
    limb representation. No overflowing signed expression is evaluated. */
 static inline int uhs_zadd64(int64_t x, int64_t y, int64_t *out) {
