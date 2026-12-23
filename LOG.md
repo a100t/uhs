@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,099,822-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,062,929-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 150 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 151 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,21 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Direct branch emission
+### Root slots shared across alternatives
+
+`Emit.disjoint` assigns mutually exclusive branches the same starting
+temporary slot. Scrutinees, captured variables and results that outlive a
+branch stay below it. `FrameReuse` checks escaping closures, failed guards
+and nested patterns under moving GC. `test/profile.py` now reports static
+root-frame capacities separately from observed process working sets.
+
+On the same compiler sources, `99805cd` and this compiler both emitted
+13,916 entries. The sum of their frame sizes fell from 93,972 to 80,058
+words, and the largest entry fell from 1,326 to 106 words. The executable
+shrank from 4,756,480 to 4,725,760 bytes. Peak self-emission working set
+was similar (656.0 vs 656.1 MiB); the run took 56.15 vs 55.33 s.
+
+### Direct branch emission (`99805cd`)
 
 The emitter tests a Boolean once for `if` and guard expressions. When both
 operands of a primitive comparison are tagged Int values it compares them

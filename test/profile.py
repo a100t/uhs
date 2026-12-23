@@ -1,6 +1,7 @@
 """Time C emission and measure peak resident memory of the compiler itself."""
 import argparse
 import os
+import re
 from pathlib import Path
 from time import perf_counter
 import subprocess as sp
@@ -51,4 +52,7 @@ if __name__ == '__main__':
     for source in args.sources:
         dest = out / (source.stem+'.c')
         elapsed,peak = measure([exe,'--emit-module','-ibin/generated',source,'-o',dest])
-        print(f'{source}: {elapsed:.3f}s, {peak:.1f} MiB peak, {dest.stat().st_size} C bytes',flush=True)
+        # Static root capacity per generated entry, not dynamic stack usage.
+        slots = [int(n) for n in re.findall(rb'^  UHS_FRAME\((\d+),',dest.read_bytes(),re.M)]
+        print(f'{source}: {elapsed:.3f}s, {peak:.1f} MiB peak, {dest.stat().st_size} C bytes, '
+              f'{len(slots)} entries, {sum(slots)} frame slots, max {max(slots,default=0)}',flush=True)

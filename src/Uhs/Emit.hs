@@ -31,6 +31,15 @@ freshTemp = Pass (\(ES n l cs) -> Right (n, ES (n + 1) l cs))
 freshLabel :: EM Int
 freshLabel = Pass (\(ES n l cs) -> Right (l, ES n (l + 1) cs))
 
+-- The first block must consume its temporaries before control can enter
+-- the second. Retain the maximum frame size, but allocate labels in order.
+-- Scrutinees, join slots and outer captures live below the common base.
+disjoint :: EM a -> EM b -> EM (a,b)
+disjoint left right = Pass (\start@(ES base _ cs) -> do
+  (a,ES high label _) <- runPass left start
+  (b,ES high' end _) <- runPass right (ES base label cs)
+  pure ((a,b),ES (max high high') end cs))
+
 temp :: Int -> String
 temp n = "t[" ++ show n ++ "]"
 
@@ -800,9 +809,8 @@ emitMatch tail env bs [test] [LClause [PCon "True" []] (LBody yes),LClause [PCon
   result <- freshTemp
   other <- freshLabel
   done <- freshLabel
-  check <- emitTest env bs other test
-  (t,a) <- emitIn tail env bs yes
-  (f,b) <- emitIn tail env bs no
+  (check,((t,a),(f,b))) <- disjoint (emitTest env bs other test)
+    (disjoint (emitIn tail env bs yes) (emitIn tail env bs no))
   pure (check ++ t ++ "  " ++ temp result ++ "=" ++ temp a ++ "; goto " ++ cLabel done ++ ";\n"
     ++ cLabel other ++ ": ;\n" ++ f ++ "  " ++ temp result ++ "=" ++ temp b ++ ";\n"
     ++ cLabel done ++ ": ;\n",result)
@@ -827,8 +835,8 @@ emitMatch tail env bindings scruts clauses = do
       pure "  uhs_die(\"non-exhaustive patterns\");\n"
     emitClauses bs result done scrutTemps (clause : rest) = do
       failure <- freshLabel
-      thisCode <- emitClause tail env bs scrutTemps failure done result clause
-      restCode <- emitClauses bs result done scrutTemps rest
+      (thisCode,restCode) <- disjoint (emitClause tail env bs scrutTemps failure done result clause)
+        (emitClauses bs result done scrutTemps rest)
       pure (thisCode ++ cLabel failure ++ ": ;\n" ++ restCode)
 
 emitClause :: Bool -> ModEnv -> [(String, Int)] -> [Int] -> Int -> Int -> Int
@@ -882,9 +890,8 @@ emitGuards :: Bool -> ModEnv -> [(String, Int)] -> Int -> Int -> Int -> [(LExpr,
 emitGuards _ _ _ failure _ _ [] = pure ("  goto " ++ cLabel failure ++ ";\n")
 emitGuards tail env bindings failure done result ((guard, body) : rest) = do
   next <- freshLabel
-  guardCode <- emitTest env bindings next guard
-  (bodyCode, bodyTemp) <- emitIn tail env bindings body
-  restCode <- emitGuards tail env bindings failure done result rest
+  (guardCode,((bodyCode,bodyTemp),restCode)) <- disjoint (emitTest env bindings next guard)
+    (disjoint (emitIn tail env bindings body) (emitGuards tail env bindings failure done result rest))
   pure (guardCode ++ bodyCode ++ "  " ++ temp result ++ " = " ++ temp bodyTemp ++ ";\n  goto "
     ++ cLabel done ++ ";\n" ++ cLabel next ++ ": ;\n" ++ restCode)
 
