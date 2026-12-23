@@ -639,9 +639,28 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
   let insert pair@(key,_) tree = let i = useSlot key in putId i (pair:atId [] i tree) tree
       choices = foldr insert Vacant pairs
       needsStack = any (\(_,n,_) -> isStackPrimitive n || stackFunction n) uses
-  if null pairs && null contexts && not needsStack then pure ds else mapM (rewrite choices) ds
+  if null pairs && null contexts && not needsStack then pure ds else do
+    final <- mapM (rewrite choices) ds
+    shared <- mapM evidenceBinding (groupNames (Just . evidenceKey) constants)
+    pure (shared ++ final)
   where
     uses = methodUses ev
+    -- Only canonical, closed dictionaries are constants. Use the inferred
+    -- type of this occurrence (including the result) rather than defaulting
+    -- an unresolved variable. User instances and forwarded givens stay local.
+    canonical sig family = case take 5 family of
+      "@ctx:" -> case splitContext family of { (a,b) -> canonical sig a && canonical sig b }
+      tag -> tag `elem` ["@num:","@ord:","@equ:"] && argumentAt (drop 5 family) sig == Just tInt
+    plainInt = null (numberGiven tInt) && null (orderGiven tInt) && null (eqGiven tInt) &&
+      not (any (\k -> dictionaryKey k "Int" `elem` map fst own) ["compare","=="])
+    constant n sig = isQualifiedFunction n && intFunctionArity (Scheme [] sig) > 0 &&
+      canonical sig (qualifiedFamily n) && plainInt
+    constants = [(sp,n,sig) | (sp,n,t) <- uses,isQualifiedFunction n,
+                  sig <- [applySubst sub t],constant n sig]
+    evidenceKey (_,n,_) = "\0intDict:" ++ unit ++ ":" ++ qualifiedFamily n
+    evidenceBinding (use@(sp,n,sig):_) = do
+      dict <- contextEvidence sp (qualifiedFamily n) sig
+      pure (HsPatBind sp (PVar sp (evidenceKey use)) (HsUnRhs dict []))
     -- Identify the library binding by its globally unique ID, not the
     -- spelling at the call site (which may be qualified or shadowed).
     reductions = [(v,(op,zero)) | (n,op,zero) <- [("sum","+",0),("product","*",1)],
@@ -1070,6 +1089,7 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
       in case (lookup n reductions,sig) of
         (Just (op,z),TFun (TList t) r) | t == tInt && r == tInt ->
           Right [(useKey sp n,foldl (HsApp sp) (HsVar sp ["foldr"]) [HsVar sp [op],HsIntLit sp z])]
+        _ | constant n sig -> Right [(useKey sp n,HsApp sp (HsVar sp [n]) (HsVar sp [evidenceKey (sp,n,sig)]))]
         _ -> do
           dict <- contextEvidence sp (qualifiedFamily n) sig
           pure [(useKey sp n,HsApp sp (HsVar sp [n]) dict)]

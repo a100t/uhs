@@ -8,6 +8,7 @@ module Uhs.Emit (emitModule) where
 import Uhs.Core
 import Uhs.Index
 import Uhs.Pass
+import Uhs.Worker (workerRefs)
 
 -- Read-only module tables ----------------------------------------------------
 
@@ -21,14 +22,14 @@ constructorTable (ModEnv _ xs) = xs
 
 -- Entry-local state ----------------------------------------------------------
 
-data ES = ES Int Int
+data ES = ES Int Int (Names (Int,LClosure))
 type EM a = Pass ES a
 
 freshTemp :: EM Int
-freshTemp = Pass (\(ES n l) -> Right (n, ES (n + 1) l))
+freshTemp = Pass (\(ES n l cs) -> Right (n, ES (n + 1) l cs))
 
 freshLabel :: EM Int
-freshLabel = Pass (\(ES n l) -> Right (l, ES n (l + 1)))
+freshLabel = Pass (\(ES n l cs) -> Right (l, ES n (l + 1) cs))
 
 temp :: Int -> String
 temp n = "t[" ++ show n ++ "]"
@@ -80,7 +81,7 @@ emitModule mainName (LModule closures _ constructors) =
             , concatMap declareBuiltin fastBuiltins
             , infos
             , concat [workerSignature lbl (length params) ++ ";\n"
-                     | (lbl,LClosure _ _ _ params (LWorker _)) <- functions]
+                     | (lbl,LClosure _ _ _ params (LWorker _ _)) <- functions]
             , concat codes
             , invoke
             , "void uhs_scan_frames(UhsRT *rt, void (*visit)(W *)) {"
@@ -108,7 +109,7 @@ reachable env mainName = visit Vacant [mainName]
       LVar "otherwise" -> ["True"]
       LVar n -> [n]
       LLit _ -> []
-      LWorker _ -> []
+      LWorker w fallback -> filter (/="") (workerRefs w) ++ maybe [] symbols fallback
       LChecked _ fallback -> symbols fallback
       LKernel _ _ -> []
       LForeign _ _ _ -> []
@@ -264,8 +265,8 @@ emitClosure _ (lbl,LClosure _ LFun [] params (LKernel kinds code)) =
         ++ (if d then "uhs_force_double" else "uhs_force_bits") ++ "(rt," ++ temp (i+1) ++ ");\n"
       body = concatMap load (zip [0..] kinds) ++ "for (;;) {\n" ++ code ++ "}\n"
   in Right (makeEntry lbl 0 count (count+1) 0 body)
-emitClosure _ (lbl,LClosure _ LFun [] params (LWorker body)) =
-  emitWorker lbl (length params) body
+emitClosure env (lbl,LClosure _ LFun [] params (LWorker body fallback)) =
+  emitWorker env lbl params body fallback
 emitClosure env closure = emitClosureWithBindings env closure
 
 -- Keep the regular entry ABI for higher-order uses and partial application.
@@ -275,10 +276,10 @@ workerSignature :: Int -> Int -> String
 workerSignature lbl n = "static uint64_t k" ++ show lbl ++ "(UhsRT *rt"
   ++ concat [",uint64_t x" ++ show i | i <- [1..n]] ++ ")"
 
-emitWorker :: Int -> Int -> IntBody -> Either String String
-emitWorker lbl n body = case runPass (workerCode reduction body) (ES (1 + slots body) 1) of
+emitWorker :: ModEnv -> Int -> [String] -> IntBody -> Maybe LExpr -> Either String String
+emitWorker env lbl params body fallback = case runPass (workerCode reduction body) (ES (1 + slots body) 1 (closureTable env)) of
   Left err -> Left err
-  Right (code, ES count labels) ->
+  Right (code, ES count labels _) ->
     let vars = [1..n]
         worker = unlines
           [ workerSignature lbl n ++ " {"
@@ -297,8 +298,17 @@ emitWorker lbl n body = case runPass (workerCode reduction body) (ES (1 + slots 
         load = concat ["uint64_t a" ++ show i ++ " = uhs_force_bits(rt," ++ temp i ++ ");\n" | i <- vars]
         call = "k" ++ show lbl ++ "(rt" ++ concat [",a" ++ show i | i <- vars] ++ ")"
         entry = load ++ "t[0] = uhs_mk_int(rt,uhs_bits_to_i64(" ++ call ++ "));\n"
-    in Right (worker ++ makeEntry lbl 0 n (n+1) 0 entry)
+    in case fallback of
+      Nothing -> Right (worker ++ makeEntry lbl 0 n (n+1) 0 entry)
+      Just lazy -> do
+        -- Do not enter a thunk to find out if the scalar version applies.
+        -- A tail jump can retry the test after a lazy first iteration.
+        ((slow,result), ES slots _ _) <- runPass (emitIn True env (zip params vars) lazy) (ES (n+1) 0 (closureTable env))
+        let ready = concat ["uhs_is_int_value(" ++ temp i ++ ") && " | i <- vars]
+            fast = "recur: ;\nif (" ++ ready ++ "1) {\n" ++ entry ++ "UHS_RETURN(0);\n}\n"
+        Right (worker ++ makeEntry lbl 0 n slots result (fast ++ slow))
   where
+    n = length params
     reduction = if linearReduction "+" body then "+" else if linearReduction "*" body then "*" else ""
     slots (KReturn _) = n
     slots (KLet slot _ rest) = max slot (slots rest)
@@ -380,6 +390,14 @@ workerValue :: IntTerm -> EM (String,String)
 workerValue term = case term of
   KSlot i -> pure ("",workerSlot i)
   KLit n -> pure ("","((uint64_t)(" ++ cIntLiteral n ++ "))")
+  KDirect name args -> do
+    cs <- inspect (\(ES _ _ entries) -> entries)
+    values <- mapM workerValue args
+    case findName name cs of
+      Just (lbl,LClosure _ LFun [] ps (LWorker _ Nothing))
+        | length ps == length args && all (null . fst) values ->
+          pure ("","k" ++ show lbl ++ "(rt" ++ concat [',':x | (_,x) <- values] ++ ")")
+      _ -> abort "backend: invalid scalar call target"
   KSelect op a b t f -> do
     parts <- mapM workerValue [a,b,t,f]
     case parts of
@@ -467,14 +485,14 @@ checkedCode arity body = do
 -- makes the indices match makeEntry's node/capture/argument layout.
 emitClosureWithBindings :: ModEnv -> (Int, LClosure) -> Either String String
 emitClosureWithBindings env (lbl, LClosure _ _ captures params body) =
-  case runPass compile (ES firstFree 0) of
+  case runPass compile (ES firstFree 0 (closureTable env)) of
     Left err -> Left err
-    Right ((code, result), ES tempCount _) ->
+    Right ((code, result), ES tempCount _ _) ->
       Right (makeEntry lbl (length captures) (length params) tempCount result code)
   where
     compile = case body of
       LChecked worker fallback -> do
-        fast <- case runPass (checkedCode (length params) worker) (ES 0 0) of
+        fast <- case runPass (checkedCode (length params) worker) (ES 0 0 Vacant) of
           Left err -> abort err
           Right (text,_) -> pure text
         (code,res) <- emitIn True env bindings fallback
@@ -576,7 +594,7 @@ emitIn tail env bindings expr = case expr of
     -- Dead locals must not keep the previous iteration's graph alive.
     code <- arguments env bindings args
     pure (code ++ "  UHS_RECUR(" ++ show first ++ "," ++ show (length args) ++ ");\n",0)
-  LWorker _ -> abort "backend: nested scalar worker"
+  LWorker _ _ -> abort "backend: nested scalar worker"
   LChecked _ _ -> abort "backend: nested checked worker"
   LKernel _ _ -> abort "backend: nested scalar kernel"
   LForeign _ _ _ -> abort "backend: nested foreign entry"
@@ -610,7 +628,7 @@ emitKnown _ env bs "\0polyRange" [lo,hi,LLit (LInt p),LLit (LInt q),LLit (LInt r
     ++ "  " ++ temp result ++ "=uhs_mk_int(rt,uhs_bits_to_i64(sum)); }\n", result)
 emitKnown tail env bs "\0sumMapRange" args@[LVar f,lo,hi] =
   case findName f (closureTable env) of
-    Just (lbl,LClosure _ LFun [] [_] (LWorker _)) -> do
+    Just (lbl,LClosure _ LFun [] [_] (LWorker _ Nothing)) -> do
       (a,x) <- emitExpr env bs lo
       (b,y) <- emitExpr env bs hi
       result <- freshTemp
@@ -760,7 +778,7 @@ emitLet tail env bindings binds body = do
     share _ = False
     closed (LApp f (LLit (LInt _))) n = closed f (n+1)
     closed (LVar f) n = case findName f (closureTable env) of
-      Just (_,LClosure _ LFun [] ps (LWorker _)) -> length ps == n
+      Just (_,LClosure _ LFun [] ps (LWorker _ Nothing)) -> length ps == n
       _ -> False
     closed _ _ = False
     fillBind bs (result, LBind _ _ _ captures) = storeFields result (map (resolveCaptured bs) captures)

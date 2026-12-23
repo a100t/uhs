@@ -1,12 +1,44 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, selectExact, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, workerPlan, workerRefs, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
+import Uhs.Index
+
+data Target = Target String Int (Names Int)
+
+-- The empty name denotes a self-call. Only terminal workers (no outgoing
+-- edges at all) can become direct callees, so native stack depth is bounded.
+workerRefs :: IntBody -> [String]
+workerRefs (KReturn x) = refs x
+workerRefs (KLet _ x next) = refs x ++ workerRefs next
+workerRefs (KIf _ x y t f) = refs x ++ refs y ++ workerRefs t ++ workerRefs f
+
+refs :: IntTerm -> [String]
+refs (KCall xs) = "" : concatMap refs xs
+refs (KDirect n xs) = n : concatMap refs xs
+refs (KBin _ x y) = refs x ++ refs y
+refs (KSelect _ x y t f) = concatMap refs [x,y,t,f]
+refs _ = []
+
+-- If an argument is only conditionally demanded, specialize the loop only
+-- for inputs that are already values. Every transition must then be total:
+-- no suspended calls except the tail transfer itself.
+workerPlan :: Names Int -> String -> [String] -> Expr -> Maybe (Bool,IntBody)
+workerPlan known name params expr = case workerBody (Target name (length params) known) params expr of
+  Right body | all (demanded body) [1..length params] -> Just (True,body)
+             | "" `elem` workerRefs body && safe body -> Just (False,body)
+  _ -> Nothing
+  where
+    total x = not ("" `elem` refs x)
+    safe (KReturn (KCall xs)) = all total xs
+    safe (KReturn x) = total x
+    safe (KLet _ x next) = total x && safe next
+    safe (KIf _ x y t f) = total x && total y && safe t && safe f
 
 -- The graph has already checked the complete Int signature and arity.
 selectWorker :: String -> [String] -> Expr -> Maybe IntBody
-selectWorker name params expr = case workerBody name params expr of
-  Right body | all (demanded body) [1..length params] -> Just body
+selectWorker name params expr = case workerPlan Vacant name params expr of
+  Just (True,body) -> Just body
   _ -> Nothing
 
 -- Reuse the demand proof for Integer. Only tail calls are admissible here:
@@ -37,7 +69,7 @@ selectExact name params expr = case selectWorker name params (lower expr) of
 -- A parameter may be unboxed only if every returning path demands it.
 -- The recursive case is induction on finite evaluations: each completed
 -- recursive call has a smaller evaluation tree and needs all its arguments.
--- Calls to other functions and partial operations are outside this fragment.
+-- A direct callee has already proved demand for every argument.
 demanded :: IntBody -> Int -> Bool
 demanded body i = case body of
   KReturn value -> uses value
@@ -49,14 +81,14 @@ demanded body i = case body of
       KLit _ -> False
       KBin _ a b -> uses a || uses b
       KCall args -> any uses args
+      KDirect _ args -> any uses args
       KSelect _ a b t f -> uses a || uses b || (uses t && uses f)
 
-workerBody :: String -> [String] -> Expr -> Either () IntBody
-workerBody self params (Match scruts clauses) = do
+workerBody :: Target -> [String] -> Expr -> Either () IntBody
+workerBody target params (Match scruts clauses) = do
   args <- mapM scrutinee scruts
   if args == params then equations clauses else Left ()
   where
-    arity = length params
     scrutinee (Var n) = Right n
     scrutinee _ = Left ()
     -- Keep one environment slot per argument, including wildcards. One
@@ -69,8 +101,8 @@ workerBody self params (Match scruts clauses) = do
     equations (Clause ps rhs:rest) = do
       fields <- mapM parameter (zip ps [1..])
       let env = zip (map fst fields) [1..]
-          lower = lowerBody self arity env
-      if length ps /= arity then Left () else case (concatMap snd fields,rhs) of
+          lower = lowerBody target env
+      if length ps /= length params then Left () else case (concatMap snd fields,rhs) of
         ([],Body e) -> lower e
         ([(i,n)],Body e) -> do
           yes <- lower e
@@ -80,37 +112,41 @@ workerBody self params (Match scruts clauses) = do
         _ -> Left ()
     guarded _ [] fallback = fallback
     guarded env ((g,e):gs) fallback = case g of
-      Var name | name == "otherwise" || name == "True" -> lowerBody self arity env e
-      _ -> lowerTest self arity env g (lowerBody self arity env e) (guarded env gs fallback)
+      Var name | name == "otherwise" || name == "True" -> lowerBody target env e
+      _ -> lowerTest target env g (lowerBody target env e) (guarded env gs fallback)
 workerBody _ _ _ = Left ()
 
-lowerTest :: String -> Int -> [(String,Int)] -> Expr -> Either () IntBody -> Either () IntBody -> Either () IntBody
-lowerTest self arity env (App (App (Var op) a) b) yes no
+lowerTest :: Target -> [(String,Int)] -> Expr -> Either () IntBody -> Either () IntBody -> Either () IntBody
+lowerTest target env (App (App (Var op) a) b) yes no
   | op `elem` ["==","/=","<","<=",">",">="] = do
-    x <- lowerTerm self arity env a
-    y <- lowerTerm self arity env b
+    x <- lowerTerm target env a
+    y <- lowerTerm target env b
     t <- yes
     f <- no
     pure (KIf op x y t f)
-lowerTest _ _ _ _ _ _ = Left ()
+lowerTest _ _ _ _ _ = Left ()
 
-lowerBody :: String -> Int -> [(String,Int)] -> Expr -> Either () IntBody
-lowerBody self arity env expr = case expr of
+lowerBody :: Target -> [(String,Int)] -> Expr -> Either () IntBody
+lowerBody target env expr = case expr of
   Match [g] [Clause [PCon "True" []] (Body yes),Clause [PCon "False" []] (Body no)] ->
-    lowerTest self arity env g (lowerBody self arity env yes) (lowerBody self arity env no)
+    lowerTest target env g (lowerBody target env yes) (lowerBody target env no)
   -- Follow seq order, even within a group. The term checker sees only
   -- preceding slots, so cycles and dependencies on later values fail.
   Let bs (App (App (Var "seq") (Var n)) next)
     | Just rhs <- lookup n [(v,e) | Bind v e <- bs] -> do
-    value <- lowerTerm self arity env rhs
-    let slot = length env + 1
-        rest = [b | b@(Bind v _) <- bs,v /= n]
-    body <- lowerBody self arity ((n,slot):env) (if null rest then next else Let rest next)
-    pure (KLet slot value body)
-  _ -> fmap KReturn (lowerTerm self arity env expr)
+      bind True n rhs [b | b@(Bind v _) <- bs,v /= n] next
+  Let (Bind n rhs:bs) next -> bind False n rhs bs next
+  _ -> fmap KReturn (lowerTerm target env expr)
+  where
+    bind strict n rhs rest next = do
+      value <- lowerTerm target env rhs
+      let slot = length env + 1
+      body <- lowerBody target ((n,slot):env) (if null rest then next else Let rest next)
+      if strict || (demanded body slot && not ("" `elem` refs value))
+        then pure (KLet slot value body) else Left ()
 
-lowerTerm :: String -> Int -> [(String,Int)] -> Expr -> Either () IntTerm
-lowerTerm self arity env = term
+lowerTerm :: Target -> [(String,Int)] -> Expr -> Either () IntTerm
+lowerTerm target@(Target self arity known) env = term
   where
     term (Lit (LInt n)) = Right (KLit n)
     term (Var name) = case lookup name env of
@@ -126,16 +162,17 @@ lowerTerm self arity env = term
     -- A C conditional can keep both alternatives lazy only when neither
     -- needs statement-level code (in particular, a recursive continuation).
     term (Match [g] [Clause [PCon "True" []] (Body a),Clause [PCon "False" []] (Body b)]) = do
-      choice <- lowerTest self arity env g (fmap KReturn (term a)) (fmap KReturn (term b))
+      choice <- lowerTest target env g (fmap KReturn (term a)) (fmap KReturn (term b))
       case choice of
         KIf op x y (KReturn t) (KReturn f) | all simple [x,y,t,f] -> Right (KSelect op x y t f)
         _ -> Left ()
     term e = call e []
-    simple (KCall _) = False
-    simple (KBin _ a b) = simple a && simple b
-    simple _ = True
+    simple x = not ("" `elem` refs x)
     call (App f a) args = call f (a:args)
     call (Var name) args | name == self && length args == arity = fmap KCall (mapM term args)
+    call (Var name) args | Just n <- findName name known, n == length args = do
+      xs <- mapM term args
+      if all simple xs then Right (KDirect name xs) else Left ()
     call _ _ = Left ()
 
 -- An unboxed loop with a unit-stride counter and an affine accumulator

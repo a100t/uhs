@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,027,964-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,189,542-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 145 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 147 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,36 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Forwarded dictionaries and pair projections
+### Static arguments and calls between workers
+
+`Static.hs` offers alternative entries for a known function or a closed
+Int dictionary at a saturated call. It considers up to two variants per
+function and 32 per program, with a 160-unit body limit. The original is
+available to other users. `EGraph` selects terminal Int workers first, then
+allows direct calls to those entries. `Worker` can also prove demand for
+shared local values. For conditionally strict loops with total transitions,
+the scalar entry checks for already-evaluated Int arguments and otherwise
+executes the original lazy code. `InstanceCalls` and `WorkerCalls` exercise
+different instantiations, unused arguments and changes of callback.
+
+`test/throughput.py` seed 58423 with seven samples (same GCC -O2 runtime
+for both revisions, including process startup) compared `0a715cd` to this
+build and GHC 9.8.4 -O2. All 21 programs matched on three runtime inputs.
+Ranges are medians in ms across three programs per family:
+
+| Family | Old | New | GHC | Old → new cells |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar helpers | 132–142 | 9.7–12.0 | 29–34 | 1,463,051–1,465,217 → 31–32 |
+| Known callbacks | 32–38 | 9.9–14.0 | 27–29 | 219,411–219,633 → 30–32 |
+| Concrete instances | 20–27 | 7.4–8.3 | 22–26 | 91,175–91,305 → 27–31 |
+
+The original twelve programs retained their allocation counts. States and
+local loops still beat GHC; changing callbacks and list pipelines still lost.
+`test/profile.py` measured 10,950 Haskell lines, a 4,746,752-byte compiler,
+and 57.45 s / **904.0 MiB** peak for self-emission. This is a working-set
+regression from 644.2 MiB and needs investigation.
+
+### Forwarded dictionaries and pair projections (`0a715cd`)
 
 `Specialize` forwards a compiler-built context when both components come
 from the same dictionary path. Repacking them at each recursive call grew

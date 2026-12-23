@@ -8,8 +8,9 @@ import Uhs.Ast (HsDecl)
 import Uhs.Fusion (fuseLoops, treeRules, rangeMap, rangeUse, listReducer)
 import Uhs.Index
 import Uhs.Kernel (kernelPlans)
+import Uhs.Static (versions)
 import Uhs.Type (TypeInfo(..), Scheme(..), Type(..), intFunctionArity)
-import Uhs.Worker (selectWorker, selectExact, affineLoop, quadratic)
+import Uhs.Worker (selectWorker, workerPlan, workerRefs, selectExact, affineLoop, quadratic)
 
 -- All rule families share the same extractor. Cost is in relative units,
 -- with stable ties so a neutral expansion never displaces the input.
@@ -20,15 +21,25 @@ cheapest = foldl1 (\a@(Choice i _) b@(Choice j _) -> if j < i then b else a)
 
 -- Worker and fusion rules have different proof obligations. Keep both the
 -- original and extracted body available: inlining can hide a producer.
-selectEntry :: Names Scheme -> [HsDecl] -> CoreModule -> String -> [String] -> Expr -> Maybe Entry
-selectEntry types ds core@(CoreModule bs _) = select
+selectEntry :: Names Scheme -> [HsDecl] -> CoreModule -> [Bind] -> String -> [String] -> Expr -> Maybe Entry
+selectEntry types ds core@(CoreModule bs _) optimized = select
   where
     plans = kernelPlans types ds
     fused = fuseLoops core
     originals = indexNames [(n,strip e) | Bind n e <- bs]
     strip (Lam _ e) = strip e
     strip e = e
-    select n args body =
+    -- Resolve terminal workers before admitting calls to them. Reuse the
+    -- *selected* entry: fusion and affine alternatives have different ABIs.
+    terminals = indexNames [(n,(length args,entry)) | Bind n rhs@(Lam _ _) <- optimized,
+      Just sig <- [findName n types],intFunctionArity sig > 0,
+      (args,body) <- [lambdaSpine rhs],Just entry@(Replace (LWorker w Nothing)) <- [choose Vacant n args body],
+      null (workerRefs w)]
+    known = indexNames [(n,k) | Bind n _ <- optimized,Just (k,_) <- [findName n terminals]]
+    select n args body = case findName n terminals of
+      Just (_,entry) -> Just entry
+      Nothing -> choose known n args body
+    choose calls n args body =
       let original = maybe body id (findName n originals)
           sig = findName n types
           arity = maybe 0 intFunctionArity sig
@@ -38,11 +49,12 @@ selectEntry types ds core@(CoreModule bs _) = select
           -- Kernel plans describe individual source equations. Only the
           -- grouped Core match tells us whether that equation stands alone.
           single = case original of { Match _ [_] -> True; _ -> False }
-          workers = [w | arity > 0,arity == length args,Just w <- [selectWorker n args body]]
+          workers = [w | arity > 0,arity == length args,Just w <- [workerPlan calls n args body]]
           candidates = Choice 100 Nothing :
             [Choice 8 (Just (Replace (LKernel kinds code))) | single, Just (kinds,code) <- [findName n plans]] ++
-            [Choice 6 (Just (Replace (LWorker w))) | w <- workers] ++
-            [Choice 1 (Just (Replace e)) | arity == 2,w <- workers,Just e <- [affineLoop w]] ++
+            [Choice 6 (Just (Replace (LWorker w Nothing))) | (True,w) <- workers] ++
+            [Choice 10 (Just (Guarded w)) | (False,w) <- workers] ++
+            [Choice 1 (Just (Replace e)) | arity == 2,(True,w) <- workers,Just e <- [affineLoop w]] ++
             [Choice 3 (Just (Replace e)) | arity == 1,Just source <- [findName n originals],Just e <- [fused source]] ++
             [Choice 12 (Just (Checked w)) | Just s <- [sig],sameType s exact,Just w <- [selectExact n args body]]
       in case cheapest candidates of { Choice _ result -> result }
@@ -162,15 +174,27 @@ unpack _ _ _ = Nothing
 
 optimizeModule :: [(String,String)] -> TypeInfo -> [HsDecl] -> CoreModule -> Either String LModule
 optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
-  let extracted = CoreModule (map binding (extras ++ binds)) cons
-  converted <- closureConvertWith (Just (demands extracted)) (selectEntry extended ds core) extracted
+  let optimized = map binding (copies ++ extras ++ binds)
+      extracted = CoreModule optimized cons
+  converted <- closureConvertWith (Just (demands extracted)) (selectEntry extended ds core optimized) extracted
   pure (guardedFusion pairs converted)
   where
     types = indexNames env
     pairs = treeRules types core
     extras = [b | (_,_,b) <- pairs]
     int = TCon "Int"
-    extended = foldr (\(Bind n _) -> insertName (n,Scheme [] (TFun int (TFun int int)))) types extras
+    fusedTypes = foldr (\(Bind n _) -> insertName (n,Scheme [] (TFun int (TFun int int)))) types extras
+    variants = versions types binds
+    copies = [b | (_,b,_) <- variants]
+    extended = foldr (\(_,Bind n _,sig) -> insertName (n,sig)) fusedTypes variants
+    copyTable = indexNames [(n,[(i,v,label,intFunctionArity sig) | ((_,i,v),Bind label _,sig) <- group]) |
+      group@(((n,_,_),_,_):_) <- groupNames (\((f,_,_),_,_) -> Just f) variants]
+    specialize (App f x) args = specialize f (x:args)
+    specialize (Var n@('\0':_)) args = case findName n copyTable of
+      Just choices -> [foldl App (Var label) (take i args ++ drop (i+1) args) |
+        (i,v,label,arity) <- choices,arity+1 == length args,Var actual:_ <- [drop i args],v == actual]
+      _ -> []
+    specialize _ _ = []
     templates = indexNames (concatMap template binds)
     constructors = indexNames [(n,c) | c@(ConInfo n _ _ _) <- cons]
     reducers = indexNames [(n,step) | b <- binds,(n,step) <- listReducer b,
@@ -252,7 +276,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
           -- Explore at most three views of one child, never their Cartesian
           -- product. Non-decreasing expansions are always fuel limited.
           extra = if fuel == 0 || i > 64 then [] else
-            inline a [b] ++ fuse env a b ++ concatMap (consumer a) (drop 1 (views x))
+            specialize a [b] ++ inline a [b] ++ fuse env a b ++ concatMap (consumer a) (drop 1 (views x))
           (alts,Graph j next) = alternatives env (max 0 (fuel-1)) (rules a b ++ extra) g
           nodes = original : map Alias alts
           best@(Choice score _) = cheapest (map price nodes)

@@ -53,6 +53,36 @@ reduce f xs a = case xs of
   y:ys -> let b = f a y in b `seq` reduce f ys b
 work n = reduce (\\u v -> u*{b} + v) (filter (>{k}) (build (n*1200))) {c}
 '''
+    # Draw these after the original cases to keep old seeds reproducible.
+    for k in range(3):
+        a,b,c = r.sample(range(7, 101, 2), 3)
+        yield f'helpers{k}', f'''
+score :: Int -> Int -> Int
+score x y = if x < y then x*{a}-y else x+y*{b}
+offset :: Int -> Int
+offset x = let r = x `mod` {c} in if r < {a} then r-x else r+2*x
+walk :: Int -> Int -> Int
+walk n x = if n <= 0 then x else
+  let a = score x n
+      b = offset a + score n a
+  in a `seq` b `seq` walk (n-1) b
+work x = walk (x*2000) x
+'''
+        yield f'functions{k}', f'''
+change :: Int -> Int
+change x = if x < 0 then {c}-x else x*{a}-{b}
+repeatWith :: (Int -> Int) -> Int -> Int -> Int
+repeatWith f 0 x = x
+repeatWith f n x = let v = f x in v `seq` repeatWith f (n-1) v
+work x = repeatWith change (x*2400) (x+{b})
+'''
+        yield f'instances{k}', f'''
+update :: (Ord a,Num a) => Int -> a -> a -> a
+update n a b = if n <= 0 then a else
+  let next = if a < b then b-a else a*{a}+b
+  in next `seq` update (n-1) b next
+work x = update (x*180) {b} {c}
+'''
 
 
 def timed(command, data=b''):

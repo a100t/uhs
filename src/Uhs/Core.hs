@@ -6,7 +6,7 @@
 
 module Uhs.Core
   ( Literal(..), Expr(..), Bind(..), Clause(..), Right(..), Pattern(..)
-  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, freeVarsExpr
+  , ConInfo(..), CoreModule(..), desugarModule, liveProgram, freeVarsExpr, lambdaSpine
   , LModule(..), LClosure(..), LKind(..), LExpr(..), LBind(..), LClause(..)
   , LRight(..), IntTerm(..), IntBody(..), Entry(..), NativeType(..), foreignClosures, closureConvert, closureConvertWith
   ) where
@@ -85,7 +85,7 @@ data LClosure = LClosure String LKind [String] [String] LExpr
 
 data LKind = LFun | LThunk
 
-data Entry = Replace LExpr | Checked IntBody
+data Entry = Replace LExpr | Checked IntBody | Guarded IntBody
 
 data LExpr
   = LVar String
@@ -100,7 +100,7 @@ data LExpr
   | LStrict String LExpr LExpr
   | LScalar [String] IntTerm -- demanded, straight-line integer expression
   | LMatch [LExpr] [LClause]
-  | LWorker IntBody
+  | LWorker IntBody (Maybe LExpr) -- optional lazy entry for unevaluated inputs
   | LChecked IntBody LExpr
   | LKernel [Bool] String
   | LForeign String [NativeType] NativeType
@@ -110,6 +110,7 @@ data NativeType = NativeInt | NativeDouble | NativeString | NativeUnit
 -- Scalar workers are closed, first-order Int programs. Slots are one-based;
 -- the first slots are parameters. Only the entry/exit touches boxed values.
 data IntTerm = KSlot Int | KLit Int | KBin String IntTerm IntTerm | KCall [IntTerm]
+             | KDirect String [IntTerm]
              | KSelect String IntTerm IntTerm IntTerm IntTerm
 data IntBody = KReturn IntTerm | KLet Int IntTerm IntBody
              | KIf String IntTerm IntTerm IntBody IntBody
@@ -599,6 +600,7 @@ convertTopBind select (Bind name expr) = case expr of
       Nothing -> convertExpr params body
       Just (Replace worker) -> pure worker
       Just (Checked worker) -> fmap (LChecked worker) (convertExpr params body)
+      Just (Guarded worker) -> fmap (LWorker worker . Just) (convertExpr params body)
     addFunction name name [] params body'
   _ -> do
     body' <- convertExpr [] expr
@@ -629,6 +631,7 @@ addFunction name label captured params body = do
     loop (LLet bs e) = LLet bs (loop e)
     loop (LStrict n x e) = LStrict n x (loop e)
     loop (LChecked w e) = LChecked w (loop e)
+    loop (LWorker w (Just e)) = LWorker w (Just (loop e))
     loop e = e
     clause (LClause ps (LBody e)) = LClause ps (LBody (loop e))
     clause (LClause ps (LGuards gs)) = LClause ps (LGuards [(g,loop e) | (g,e) <- gs])
