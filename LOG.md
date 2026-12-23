@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,236,507-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,099,822-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 149 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 150 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,23 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Scalar predicates
+### Direct branch emission
+
+The emitter tests a Boolean once for `if` and guard expressions. When both
+operands of a primitive comparison are tagged Int values it compares them
+directly; all other inputs use ordinary runtime comparison. `BranchValues`
+covers NaN, boxed integers, lists, lazy branches and shadowed `otherwise`.
+
+With `test/throughput.py` seed 65029, seven samples, the same GCC -O2 runtime
+and `79d8bfa` as baseline, callback medians fell from 75–89 to 53–69 ms
+and list medians from 69–80 to 55–70 ms. All six were still slower than
+GHC 9.8.4 -O2. The other 15 programs ran faster than GHC but had mixed
+timings vs the baseline (8–15 ms including process startup). All 21
+programs matched on three inputs, with unchanged UHS allocation counts.
+The seed shrank by 136,685 bytes. `test/profile.py` measured a 4,756,480-byte
+compiler, 11,038 Haskell lines and 67.85 s / 655.6 MiB peak self-emission.
+
+### Scalar predicates (`79d8bfa`)
 
 Monomorphic functions from Int arguments to Bool can now keep the result
 as a bit inside the worker and return a normal constructor at the entry.

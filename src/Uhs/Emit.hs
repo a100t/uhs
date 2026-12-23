@@ -796,6 +796,16 @@ emitLet tail env bindings binds body = do
       Nothing -> error "backend: capture missing from recursive environment"
 
 emitMatch :: Bool -> ModEnv -> [(String, Int)] -> [LExpr] -> [LClause] -> EM (String, Int)
+emitMatch tail env bs [test] [LClause [PCon "True" []] (LBody yes),LClause [PCon "False" []] (LBody no)] = do
+  result <- freshTemp
+  other <- freshLabel
+  done <- freshLabel
+  check <- emitTest env bs other test
+  (t,a) <- emitIn tail env bs yes
+  (f,b) <- emitIn tail env bs no
+  pure (check ++ t ++ "  " ++ temp result ++ "=" ++ temp a ++ "; goto " ++ cLabel done ++ ";\n"
+    ++ cLabel other ++ ": ;\n" ++ f ++ "  " ++ temp result ++ "=" ++ temp b ++ ";\n"
+    ++ cLabel done ++ ": ;\n",result)
 emitMatch tail env bindings scruts [LClause pats (LBody body)]
   | length scruts == length pats && all trivial pats = do
     parts <- mapM (emitExpr env bindings) scruts
@@ -851,18 +861,31 @@ emitRightWithEnv _ env bindings failure done result (LTrial trial) = do
     ++ "  if (uhs_info_at((W *)" ++ v ++ ")->tag == 3) goto " ++ cLabel failure ++ ";\n"
     ++ "  " ++ temp result ++ " = ((W *)" ++ v ++ ")[1]; goto " ++ cLabel done ++ ";\n")
 
+-- Branch on the test once. Preserve the ordinary comparison path for
+-- structural values, characters, boxed numbers and unevaluated operands.
+emitTest :: ModEnv -> [(String,Int)] -> Int -> LExpr -> EM String
+emitTest env bs failure test = case test of
+  LVar "otherwise" -> pure ""
+  LVar "True" -> pure ""
+  LApp (LApp (LVar op) a) b | op `elem` ["==","/=","<",">","<=",">="],
+    Just (fn,_) <- lookup op fastBuiltins -> do
+      (left,x) <- emitExpr env bs a
+      (right,y) <- emitExpr env bs b
+      let cmp = if op == "/=" then "!=" else op
+      pure (left ++ right ++ jump ("UHS_TEST(" ++ cmp ++ "," ++ fn ++ "," ++ temp x ++ "," ++ temp y ++ ")"))
+  _ -> do
+    (code,x) <- emitExpr env bs test
+    pure (code ++ jump ("uhs_expect_bool(rt," ++ temp x ++ ")"))
+  where jump condition = "  if (!" ++ condition ++ ") goto " ++ cLabel failure ++ ";\n"
+
 emitGuards :: Bool -> ModEnv -> [(String, Int)] -> Int -> Int -> Int -> [(LExpr, LExpr)] -> EM String
 emitGuards _ _ _ failure _ _ [] = pure ("  goto " ++ cLabel failure ++ ";\n")
 emitGuards tail env bindings failure done result ((guard, body) : rest) = do
   next <- freshLabel
-  (guardCode, guardTemp) <- emitExpr env bindings guard
+  guardCode <- emitTest env bindings next guard
   (bodyCode, bodyTemp) <- emitIn tail env bindings body
   restCode <- emitGuards tail env bindings failure done result rest
-  pure (guardCode
-    ++ "  " ++ temp guardTemp ++ " = uhs_eval(rt, " ++ temp guardTemp ++ ");\n"
-    ++ "  if (UHS_ISIMM(" ++ temp guardTemp ++ ") || (uhs_info_at((W *)"
-    ++ temp guardTemp ++ ")->tag != 5)) goto " ++ cLabel next ++ ";\n"
-    ++ bodyCode ++ "  " ++ temp result ++ " = " ++ temp bodyTemp ++ ";\n  goto "
+  pure (guardCode ++ bodyCode ++ "  " ++ temp result ++ " = " ++ temp bodyTemp ++ ";\n  goto "
     ++ cLabel done ++ ";\n" ++ cLabel next ++ ": ;\n" ++ restCode)
 
 -- Pattern emission -----------------------------------------------------------

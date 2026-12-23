@@ -1254,17 +1254,6 @@ static double uhs_expect_double(UhsRT *rt, W v) {
   return uhs_double_val(v);
 }
 
-static int uhs_expect_bool(UhsRT *rt, W v) {
-  UhsInfo *info;
-  v = uhs_eval(rt, v);
-  if (v == 0 || UHS_ISIMM(v)) uhs_die("expected Bool");
-  info = uhs_info_at((W *)v);
-  if (info->tag == 5) return 1;
-  if (info->tag == 4) return 0;
-  uhs_die("expected Bool");
-  return 0;
-}
-
 static W uhs_bool(int value) { return value ? UHS_TRUE : UHS_FALSE; }
 
 static int64_t uhs_int_add(int64_t a, int64_t b) {

@@ -194,6 +194,27 @@ W    uhs_perform_io(UhsRT *rt, W action);
 W    uhs_builtin(const char *name); /* static builtin closure/value, 0 if unknown */
 W    uhs_invoke(UhsRT *rt, int label, W node, int argc, W *argv);
 
+static inline int uhs_expect_bool(UhsRT *rt, W v) {
+  v = uhs_eval(rt,v);
+  if (v && UHS_ISPTR(v)) {
+    unsigned tag = uhs_info_at((W *)v)->tag;
+    if (tag == 4 || tag == 5) return tag == 5;
+  }
+  uhs_die("expected Bool");
+  return 0;
+}
+
+/* x and y are rooted slots, not expressions. Only two tagged Int values
+   bypass generic equality/ordering. Either operand may otherwise be lazy. */
+static inline int uhs_compare_test(UhsRT *rt, W fn, W x, W y) {
+  rt->ar[0] = x;
+  rt->ar[1] = y;
+  return uhs_expect_bool(rt,uhs_call_known(rt,fn,2));
+}
+#define UHS_TEST(op,fn,x,y) \
+  (((x)&3)==1 && ((y)&3)==1 ? (UHS_INTVAL(x) op UHS_INTVAL(y)) : \
+    uhs_compare_test(rt,(W)uhs_fun_##fn,(x),(y)))
+
 /* Enter only the intermediate pairs. Each eval roots its input and the
    selected field is read after any collection. The last field stays lazy. */
 static inline W uhs_project(UhsRT *rt, W v, const char *path) {
