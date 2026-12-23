@@ -141,6 +141,22 @@ static void check_string(UhsRT *rt, W value, const char *expected) {
   check(equal, expected);
 }
 
+/* With a low large-space threshold, force several growth steps and then
+   repeated copies at constant capacity. Only one scoped root owns the list. */
+static void check_survivors(UhsRT *rt) {
+  W xs = uhs_mk_nil(rt);
+  UhsRoot root;
+  root.slot = &xs; root.next = rt->roots; rt->roots = &root;
+  for (int i = 1; i <= 4096; ++i) xs = uhs_mk_cons(rt,UHS_MKINT(i),xs);
+  for (int i = 4096; i > 0; --i) {
+    if (i % 512 == 0) uhs_gc(rt);
+    check(UHS_ISPTR(xs) && xs && ((W *)xs)[1] == UHS_MKINT(i),"corrupt relocated list");
+    xs = ((W *)xs)[2];
+  }
+  check(xs == uhs_mk_nil(rt),"corrupt relocated list tail");
+  rt->roots = root.next;
+}
+
 int main(int argc, char **argv) {
   UhsRT rt_storage;
   UhsRT *rt = &rt_storage;
@@ -360,6 +376,7 @@ int main(int argc, char **argv) {
   check(as_int(rt, list_head(rt, list)) == 1, "root survives explicit GC");
 
   rt->roots = 0;
+  check_survivors(rt);
   puts("runtime_direct_test: ok");
   return 0;
 }

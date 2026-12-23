@@ -37,6 +37,9 @@ static W *uhs_from, *uhs_to;
 #define UHS_HEAP_WORDS (1u << 18)
 #endif
 static size_t uhs_heapW = UHS_HEAP_WORDS;
+#ifndef UHS_LARGE_SPACE
+#define UHS_LARGE_SPACE ((64u << 20) / sizeof(W))
+#endif
 static size_t uhs_stackW = 1 << 16;     /* words */
 static size_t uhs_gc_count = 0;
 
@@ -44,11 +47,14 @@ static size_t uhs_gc_count = 0;
    from timings. The ordinary runtime has no per-allocation counters. */
 #ifdef UHS_STATS
 static uint64_t uhs_cells, uhs_words, uhs_limb_requests, uhs_limb_mallocs;
+static size_t uhs_max_live;
+static uint64_t uhs_copied;
 static void uhs_stats(void) {
-  fprintf(stderr,"UHS cells=%llu bytes=%llu collections=%zu space_bytes=%zu limb_requests=%llu limb_mallocs=%llu\n",
+  fprintf(stderr,"UHS cells=%llu bytes=%llu collections=%zu space_bytes=%zu limb_requests=%llu limb_mallocs=%llu max_live_bytes=%zu copied_bytes=%llu\n",
     (unsigned long long)uhs_cells,(unsigned long long)(uhs_words*sizeof(W)),
     uhs_gc_count,uhs_heapW*sizeof(W),(unsigned long long)uhs_limb_requests,
-    (unsigned long long)uhs_limb_mallocs);
+    (unsigned long long)uhs_limb_mallocs,uhs_max_live*sizeof(W),
+    (unsigned long long)(uhs_copied*sizeof(W)));
 }
 #endif
 
@@ -323,7 +329,10 @@ static void uhs_gc_(UhsRT *rt, size_t target_words) {
   }
 #endif
   rt->to = uhs_from;
-  if (target_words != uhs_heapW) {
+  /* An inactive large semispace has no remaining roots. Release it so
+     only the live prefix of the next copy needs physical pages. Keep the
+     usual ping-pong buffers for small, frequently collected heaps. */
+  if (target_words != uhs_heapW || target_words >= UHS_LARGE_SPACE) {
     free(rt->to);
     rt->to = NULL;
   }
@@ -333,6 +342,10 @@ static void uhs_gc_(UhsRT *rt, size_t target_words) {
   rt->hp = uhs_from + uhs_scan_hp;
   rt->hpLim = uhs_from + uhs_heapW;
   uhs_gc_count++;
+#ifdef UHS_STATS
+  if (uhs_scan_hp > uhs_max_live) uhs_max_live = uhs_scan_hp;
+  uhs_copied += uhs_scan_hp;
+#endif
 }
 
 void uhs_gc(UhsRT *rt) {
@@ -350,8 +363,11 @@ W uhs_alloc(UhsRT *rt, size_t n) {
     if (n > (size_t)(rt->hpLim - rt->hp) || uhs_scan_hp > uhs_heapW - uhs_heapW / 4) {
       size_t target = uhs_heapW;
       do {
-        if (target > (SIZE_MAX / sizeof(W) - 16) / 2) uhs_die("out of memory (heap limit)");
-        target *= 2;
+        /* Small heaps double. For large heaps leave at least a third
+           free without reserving two more full semispaces. */
+        size_t extra = target >= UHS_LARGE_SPACE ? target / 2 + target % 2 : target;
+        if (extra > SIZE_MAX / sizeof(W) - 16 - target) uhs_die("out of memory (heap limit)");
+        target += extra;
       } while (n > target - uhs_scan_hp);
       uhs_gc_(rt, target);
     }

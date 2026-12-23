@@ -65,7 +65,7 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,189,542-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,191,523-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
@@ -92,7 +92,30 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Static arguments and calls between workers
+### Large-heap working set
+
+Above a 64 MiB semispace the collector grows by half and frees the
+inactive space after copying. Small heaps keep both buffers and double on
+growth. The allocator and OS determine how much physical memory is returned.
+`UHS_STATS` adds maximum live bytes observed at collection and cumulative
+bytes copied. Both counters stay zero if no collection ran. To exercise
+large-heap behavior cheaply, compile the direct runtime test with
+`-DUHS_DEBUG_GC -DUHS_HEAP_WORDS=128 -DUHS_LARGE_SPACE=1024` (units: words).
+
+Relinking the same compiler module with the two instrumented runtimes and
+emitting the same input produced identical C. Collections increased from
+396 to 425 and final semispace capacity fell from 512 to 324 MiB. The new
+runtime observed 207,750,496 live bytes at peak and copied 12,328,768,120
+bytes in total. The standalone compiler measured 657.5 MiB peak vs 904.0
+at `ec5add3`, with a time cost in these single runs (69.71 vs 57.45 s).
+
+Full output matched on all 14 stress/workload programs. The same five
+still lost to GHC. For local inputs 6, 7 and 8, three-run split-runtime
+medians were 35.02/14.54/8.41 s vs 8.30/4.00/1.15 s for GHC 9.8.4 -O2.
+Since `0a715cd` the new workers reduced managed cell counts on 6 from
+165,000,223 to 135,000,222 and on 8 from 299,827,996 to 59,827,980.
+
+### Static arguments and calls between workers (`ec5add3`)
 
 `Static.hs` offers alternative entries for a known function or a closed
 Int dictionary at a saturated call. It considers up to two variants per
