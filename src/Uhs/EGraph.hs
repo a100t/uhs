@@ -43,7 +43,7 @@ selectEntry types ds core@(CoreModule bs _) = select
             [Choice 8 (Just (Replace (LKernel kinds code))) | single, Just (kinds,code) <- [findName n plans]] ++
             [Choice 6 (Just (Replace (LWorker w))) | w <- workers] ++
             [Choice 1 (Just (Replace e)) | arity == 2,w <- workers,Just e <- [affineLoop w]] ++
-            [Choice 3 (Just (Replace e)) | arity == 1,Just e <- [fused original]] ++
+            [Choice 3 (Just (Replace e)) | arity == 1,Just source <- [findName n originals],Just e <- [fused source]] ++
             [Choice 12 (Just (Checked w)) | Just s <- [sig],sameType s exact,Just w <- [selectExact n args body]]
       in case cheapest candidates of { Choice _ result -> result }
 
@@ -94,7 +94,7 @@ leaf e g@(Graph i table) = case e of
       Just c -> (c,g)
       Nothing -> (cls,Graph (i+1) ((key,cls):table))
 
-type Template = ([String],Expr)
+type Template = ([String],Expr,Int)
 
 data Fact = TreeCall String Expr Expr | RangeView (Expr,Expr,String)
 
@@ -107,14 +107,58 @@ template (Bind name rhs) = collect [] rhs
     collect args (Match xs [Clause ps (Body body)])
       | not (null args) && length args == length ps && length ps == length xs &&
         [n | Var n <- xs] == reverse args && length params == length ps &&
-        cost body <= 9 = [(name,(params,body))]
+        size <= 48 = [(name,(params,body,size))]
       where params = [n | PVar n <- ps]
+            size = cost body
     collect _ _ = []
-    cost (Var n) = if n == name then 10 else 1
+    cost (Var n) = if n == name then 49 else 1
     cost (Lit (LInt _)) = 1
     cost (Lit (LChar _)) = 1
-    cost (App f x) = let n = cost f in if n > 9 then n else n + cost x
-    cost _ = 10
+    cost (App f x) = let n = cost f in if n > 48 then n else n + cost x
+    -- Branches always exceed the ordinary inlining budget. Open one only
+    -- if doing so will eliminate the result constructor on every path.
+    cost (Match [g] [Clause [PCon "True" []] (Body a),Clause [PCon "False" []] (Body b)]) =
+      7 + cost g + cost a + cost b
+    cost _ = 49
+
+-- Case-of-constructor, possibly underneath a small producer's decisions.
+-- Require a demanding first row and consume each continuation at most once:
+-- no cloning code or local binder IDs, even for a shared default branch.
+unpack :: Names ConInfo -> [Clause] -> Expr -> Maybe Expr
+unpack cons rows@(Clause [PCon _ _] _:_) input = fmap snd (open input)
+  where
+    open (Match [g] [Clause [PCon "True" []] (Body a),Clause [PCon "False" []] (Body b)]) = do
+      (xs,t) <- open a
+      (ys,f) <- open b
+      if any (`elem` ys) xs then Nothing else
+        Just (xs ++ ys,Match [g] [Clause [PCon "True" []] (Body t),Clause [PCon "False" []] (Body f)])
+    open e = spine e []
+    spine (App f x) args = spine f (x:args)
+    spine (Var c) args = case findName c cons of
+      Just (ConInfo _ _ n mask) | length args == n -> select c (zip (flags n mask) args) rows
+      _ -> Nothing
+    spine _ _ = Nothing
+    flags 0 _ = []
+    flags n [bits] = (bits `rem` 2 /= 0) : flags (n-1) [bits `quot` 2]
+    flags _ wide = map (/=0) wide
+    select c fields (Clause [PCon k ps] rhs:rest)
+      | c /= k = select c fields rest
+      | length ps == length fields = bind k fields ps rhs
+    select _ fields (Clause [PWild] rhs:_) = bind "" fields (replicate (length fields) PWild) rhs
+    select _ _ _ = Nothing
+    bind k fields ps (Body e) | all simple ps = Just ([k],foldr field e (zip fields ps))
+    bind _ _ _ _ = Nothing
+    simple PWild = True
+    simple (PVar _) = True
+    simple _ = False
+    -- seq bindings force strict fields left to right, including discarded
+    -- fields. A variable-only match shares a lazy argument without forcing it.
+    field ((True,x),PVar n) body = Let [Bind n x] (call "seq" (Var n) body)
+    field ((True,x),_) body = call "seq" x body
+    field ((False,x),PVar n) (Var v) | n == v = x
+    field ((False,x),p@(PVar _)) body = Match [x] [Clause [p] (Body body)]
+    field _ body = body
+unpack _ _ _ = Nothing
 
 optimizeModule :: [(String,String)] -> TypeInfo -> [HsDecl] -> CoreModule -> Either String LModule
 optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
@@ -128,6 +172,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     int = TCon "Int"
     extended = foldr (\(Bind n _) -> insertName (n,Scheme [] (TFun int (TFun int int)))) types extras
     templates = indexNames (concatMap template binds)
+    constructors = indexNames [(n,c) | c@(ConInfo n _ _ _) <- cons]
     reducers = indexNames [(n,step) | b <- binds,(n,step) <- listReducer b,
       Just (Scheme [] (TFun (TList (TCon "Int")) (TFun (TCon "Int") (TCon "Int")))) <- [findName n types]]
     -- Use the same demand and type proof as the ordinary worker. The
@@ -175,13 +220,23 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
             share _ rhs = rhs
             scope = spans ++ facts ++ env
         in Let [Bind n (opt scope (share n rhs)) | Bind n rhs <- bounds ++ bs] (opt scope body)
-      Match [p] [Clause [PCon "True" []] (Body yes),Clause [PCon "False" []] (Body no)] ->
-        case opt env p of
-          Var "True" -> opt env yes
-          Var "False" -> opt env no
-          test -> Match [test] [Clause [PCon "True" []] (Body (opt env yes)),Clause [PCon "False" []] (Body (opt env no))]
+      Match [p] cs@(Clause [PCon _ _] _:_) ->
+        let input = opt env p
+            rows = map (clause env) cs
+            -- Charge a call and allocation, plus each test and field load
+            -- that disappears from the consumer's decision tree.
+            tests = sum [4 + length ps | Clause [PCon _ ps] _ <- cs]
+            original = Choice (24 + tests) (Match [input] rows)
+            choices = [Choice size out | (size,x) <- (0,input) : producer input [],
+                          Just out <- [unpack constructors rows x]]
+        in case cheapest (original:choices) of { Choice _ result -> result }
       Match xs cs -> Match (map (opt env) xs) (map (clause env) cs)
       _ -> e
+    producer (App f x) args | atom x = producer f (x:args)
+    producer (Var n@('\0':_)) args@(_:_) = case findName n templates of
+      Just (ps,e,size) | length ps == length args -> [(size,replace (zip ps args) e)]
+      _ -> []
+    producer _ _ = []
     -- Limit both rewrite depth and the size of the local congruence table.
     -- Large expressions continue in fresh regions, never dropping input.
     build env fuel (App f x) g =
@@ -262,10 +317,10 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     -- Never duplicate a computation or move one underneath a lambda.
     inline (App f a) xs = inline f (a:xs)
     inline (Var n@('\0':_)) xs = case findName n templates of
-      Just (ps,body) | length ps == length xs && and (zipWith (safe body) ps xs) -> [replace (zip ps xs) body]
+      Just (ps,body,size) | size <= 9 && length ps == length xs && and (zipWith (safe body) ps xs) -> [replace (zip ps xs) body]
       _ -> []
     inline f@(Lam _ _) xs = case template (Bind "" f) of
-      [(_,(ps,body))] | length ps == length xs && and (zipWith (safe body) ps xs) -> [replace (zip ps xs) body]
+      [(_,(ps,body,size))] | size <= 9 && length ps == length xs && and (zipWith (safe body) ps xs) -> [replace (zip ps xs) body]
       _ -> []
     inline _ _ = []
     safe body n e = atom e || occurrences n body <= 1
@@ -278,6 +333,8 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     atom _ = False
     replace env (Var n) = maybe (Var n) id (lookup n env)
     replace env (App f x) = App (replace env f) (replace env x)
+    replace env (Match [g] [Clause p (Body a),Clause q (Body b)]) =
+      Match [replace env g] [Clause p (Body (replace env a)),Clause q (Body (replace env b))]
     replace _ e = e
 
 -- Open a single-use list producer to its consumer without duplicating it.

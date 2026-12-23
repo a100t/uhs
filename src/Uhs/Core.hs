@@ -109,6 +109,7 @@ data NativeType = NativeInt | NativeDouble | NativeString | NativeUnit
 -- Scalar workers are closed, first-order Int programs. Slots are one-based;
 -- the first slots are parameters. Only the entry/exit touches boxed values.
 data IntTerm = KSlot Int | KLit Int | KBin String IntTerm IntTerm | KCall [IntTerm]
+             | KSelect String IntTerm IntTerm IntTerm IntTerm
 data IntBody = KReturn IntTerm | KLet Int IntTerm IntBody
              | KIf String IntTerm IntTerm IntBody IntBody
 
@@ -515,7 +516,11 @@ builtinConstructors =
   ]
 
 moduleConstructors :: [A.HsDecl] -> [ConInfo]
-moduleConstructors decls = builtinConstructors ++ userConstructors 10 decls
+moduleConstructors decls = ordinary ++ tuples
+  where
+    ordinary = builtinConstructors ++ userConstructors 10 decls
+    next = maximum [tag | ConInfo _ tag _ _ <- ordinary] + 1
+    tuples = [ConInfo ('(' : replicate (n-1) ',' ++ ")") (next+n-2) n [0] | n <- [2..62]]
 
 userConstructors :: Int -> [A.HsDecl] -> [ConInfo]
 userConstructors _ [] = []
@@ -546,14 +551,18 @@ constructorShape (A.HsRecConDecl _ name fields) = (name, map snd fields)
 
 type C a = Pass CState a
 type Demand = String -> Int -> Int
-data CState = CState Int [LClosure] (Maybe Demand)
+type Selector = String -> [String] -> Expr -> Maybe Entry
+data CState = CState Int [LClosure] (Maybe Demand) Selector
 
 freshClosureName :: C String
-freshClosureName = Pass (\(CState n closures demand) ->
-  Right ('\0' : "closure" ++ show n, CState (n + 1) closures demand))
+freshClosureName = Pass (\(CState n closures demand select) ->
+  Right ('\0' : "closure" ++ show n, CState (n + 1) closures demand select))
 
 addClosure :: LClosure -> C ()
-addClosure closure = modify (\(CState n closures demand) -> CState n (closure : closures) demand)
+addClosure closure = modify (\(CState n closures demand select) -> CState n (closure : closures) demand select)
+
+getDemand :: C (Maybe Demand)
+getDemand = inspect (\(CState _ _ d _) -> d)
 
 -- | Convert all Core bindings to static or dynamically allocated closures.
 closureConvert :: CoreModule -> Either String LModule
@@ -561,13 +570,13 @@ closureConvert = closureConvertWith Nothing (\_ _ _ -> Nothing)
 
 -- Select workers before allocating any lazy argument closures. An ineligible
 -- definition takes exactly the same conversion path as an unoptimized one.
-closureConvertWith :: Maybe Demand -> (String -> [String] -> Expr -> Maybe Entry) -> CoreModule -> Either String LModule
+closureConvertWith :: Maybe Demand -> Selector -> CoreModule -> Either String LModule
 closureConvertWith demand select (CoreModule binds constructors) =
   case duplicateTopNames binds of
     Just name -> Left ("duplicate top-level binding for '" ++ name ++ "'")
-    Nothing -> case runPass (mapM_ (convertTopBind select) binds) (CState 0 [] demand) of
+    Nothing -> case runPass (mapM_ (convertTopBind select) binds) (CState 0 [] demand select) of
       Left err -> Left err
-      Right ((), CState _ closures _) ->
+      Right ((), CState _ closures _ _) ->
         Right (LModule (reverse closures) (map bindName binds) constructors)
 
 duplicateTopNames :: [Bind] -> Maybe String
@@ -581,7 +590,7 @@ duplicateTopNames = check Vacant
 bindName :: Bind -> String
 bindName (Bind name _) = name
 
-convertTopBind :: (String -> [String] -> Expr -> Maybe Entry) -> Bind -> C ()
+convertTopBind :: Selector -> Bind -> C ()
 convertTopBind select (Bind name expr) = case expr of
   Lam _ _ -> do
     let (params, body) = lambdaSpine expr
@@ -606,7 +615,7 @@ lambdaSpine expr = ([], expr)
 -- directly. In particular, a trial still needs to inspect its result.
 addFunction :: String -> String -> [String] -> [String] -> LExpr -> C ()
 addFunction name label captured params body = do
-  mode <- inspect (\(CState _ _ d) -> d)
+  mode <- getDemand
   let entry = case mode of { Nothing -> body; Just _ -> loop body }
   addClosure (LClosure label LFun captured params entry)
   where
@@ -637,6 +646,13 @@ convertExpr available expr = case expr of
     let n = length args
     addClosure (LClosure name LFun [] (replicate n "") (LKernel (replicate n False) code))
     convertApp available (Var name) args
+  -- When a primitive already demands n first, let the evaluator suspend
+  -- its update instead of entering the RHS on the native stack. This also
+  -- works for recursive calls through a callback, in both compiler modes.
+  Let binds (App (App (Var "seq") (Var n)) body@(App (App (Var op) x) y))
+    | op `elem` ["+","-","*","div","mod","quot","rem"],
+      case (x,y) of { (Var v,_) -> n == v; (Lit (LInt _),Var v) -> n == v; _ -> False } ->
+        convertLet available binds body
   -- Peel strict bindings in demand order, not declaration order. Later
   -- bindings may use a peeled value; never split a recursive dependency.
   Let binds (App (App (Var "seq") (Var n)) body)
@@ -707,7 +723,7 @@ scalarRegion _ = Nothing
 
 convertForced :: [String] -> Expr -> C LExpr
 convertForced available e = do
-  demand <- inspect (\(CState _ _ d) -> d)
+  demand <- getDemand
   case demand of
     Just _ -> case scalarRegion e of
       Just scalar -> pure scalar
@@ -721,7 +737,7 @@ convertApp :: [String] -> Expr -> [Expr] -> C LExpr
 convertApp available (App f a) args = convertApp available f (a : args)
 convertApp available f args = do
   fun <- convertExpr available f
-  demand <- inspect (\(CState _ _ d) -> d)
+  demand <- getDemand
   let first = case (demand,f) of { (Just d,Var n) -> d n (length args); _ -> -1 }
       argument (i,e) | i == first, Just x <- scalarRegion e = pure ([],x)
       argument (_,e) = convertArgument available e
@@ -775,9 +791,17 @@ convertLocalBind recursiveAvailable (Bind name expr) = do
   case expr of
     Lam _ _ -> do
       let (params, body) = lambdaSpine expr
-      body' <- convertExpr (params ++ captured) body
-      addFunction name closureName captured params body'
-      pure (LBind name closureName LFun captured)
+      select <- inspect (\(CState _ _ _ s) -> s)
+      -- A complete worker replaces self references with jumps. An escaping
+      -- function still has its ordinary curried entry, now with no captures.
+      case if all (==name) captured then select name params body else Nothing of
+        Just (Replace worker) -> do
+          addClosure (LClosure closureName LFun [] params worker)
+          pure (LBind name closureName LFun [])
+        _ -> do
+          body' <- convertExpr (params ++ captured) body
+          addFunction name closureName captured params body'
+          pure (LBind name closureName LFun captured)
     _ -> do
       body' <- convertExpr captured expr
       addClosure (LClosure closureName LThunk captured [] body')

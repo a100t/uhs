@@ -830,6 +830,12 @@ static W uhs_make_node(UhsRT *rt, UhsInfo *info, int nfields,
   return value;
 }
 
+static W uhs_int_binary(UhsRT *rt, int op, W a, W b);
+
+/* The contiguous binary Int entries share operand order and the pending
+   update stack. Keep partial operations lazy until the divisor is known. */
+static int uhs_int_op(int label) { return label >= L_ADD && label <= L_REM; }
+
 /* Small lazy applications share two entries instead of generating a C
    function per site. As with a normal thunk, evaluation updates the node. */
 W uhs_defer(UhsRT *rt, W fn, W x, W y) {
@@ -837,11 +843,12 @@ W uhs_defer(UhsRT *rt, W fn, W x, W y) {
      must not enter either operand: even an unused argument can diverge. */
   if (fn == (W)uhs_fun_id && !y) return x;
   if (fn == (W)uhs_fun_const && y) return x;
-  if (y && (fn == (W)uhs_fun_add || fn == (W)uhs_fun_sub || fn == (W)uhs_fun_mul)
-        && uhs_is_int_value(x) && uhs_is_int_value(y)) {
-    uint64_t a = (uint64_t)uhs_int_value(x), b = (uint64_t)uhs_int_value(y);
-    uint64_t z = fn == (W)uhs_fun_add ? a+b : fn == (W)uhs_fun_sub ? a-b : a*b;
-    return uhs_mk_int(rt,uhs_bits_to_i64(z));
+  if (y && fn && UHS_ISPTR(fn)) {
+    UhsInfo *info = uhs_info_at((W *)fn);
+    if (info->tag == TAG_FUN && uhs_int_op((int)info->entry) &&
+        uhs_is_int_value(x) && uhs_is_int_value(y) &&
+        (info->entry <= L_MUL || uhs_int_value(y) != 0))
+      return uhs_int_binary(rt,(int)info->entry,x,y);
   }
   return uhs_make_node(rt,y ? &uhs_info_h_apply2 : &uhs_info_h_apply,y ? 3 : 2,fn,x,y);
 }
@@ -865,7 +872,6 @@ static W uhs_file_failure(UhsRT *rt, int err) {
 }
 
 static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv);
-static W uhs_int_binary(UhsRT *rt, int op, W a, W b);
 
 static W uhs_call(UhsRT *rt, int label, W node, int argc, W *argv) {
   W *old_arp = rt->arp;
@@ -896,7 +902,7 @@ static W uhs_call(UhsRT *rt, int label, W node, int argc, W *argv) {
     label = (int)uhs_info_at((W *)node)->entry;
     /* Let eval demand the operands iteratively. Only eval enters with zero
        arguments; callers of apply still get the final value as usual. */
-    if (from_thunk && label >= L_ADD && label <= L_MUL) break;
+    if (from_thunk && uhs_int_op(label)) break;
     rt->tail_call = 0;
     rt->tail_fn = 0;
   }
@@ -1263,6 +1269,17 @@ static W uhs_int_binary(UhsRT *rt, int op, W a, W b) {
   if (!uhs_is_int_value(a) || !uhs_is_int_value(b)) uhs_die("expected Int");
   x = uhs_int_value(a);
   y = uhs_int_value(b);
+  if (op >= L_DIV) {
+    int64_t q, r;
+    if (!y) uhs_die("integer division by zero");
+    if (x == INT64_MIN && y == -1) { q = x; r = 0; }
+    else { q = x / y; r = x % y; }
+    if ((op == L_DIV || op == L_MOD) && r && ((r < 0) != (y < 0))) {
+      q = uhs_int_sub(q,1);
+      r = uhs_int_add(r,y);
+    }
+    return uhs_mk_int(rt, op == L_QUOT || op == L_DIV ? q : r);
+  }
   return uhs_mk_int(rt, op == L_ADD ? uhs_int_add(x, y) :
                         op == L_SUB ? uhs_int_sub(x, y) : uhs_int_mul(x, y));
 }
@@ -3327,31 +3344,11 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
     case L_NEW_CHAN: case L_NEW_CELL:
       result = uhs_make_node(rt,&uhs_info_queue,2,0,0,0); break;
     case L_ADD: case L_SUB: case L_MUL:
+    case L_QUOT: case L_REM: case L_DIV: case L_MOD:
       a = uhs_eval(rt, a);
       b = uhs_eval(rt, b);
       result = uhs_int_binary(rt, label, a, b);
       break;
-    case L_QUOT:
-    case L_REM:
-    case L_DIV:
-    case L_MOD: {
-      int64_t x = uhs_expect_int(rt, a), y = uhs_expect_int(rt, b);
-      int64_t q, r;
-      if (y == 0) uhs_die("integer division by zero");
-      if (x == INT64_MIN && y == -1) {
-        q = x;
-        r = 0;
-      } else {
-        q = x / y;
-        r = x % y;
-      }
-      if ((label == L_DIV || label == L_MOD) && r != 0 && ((r < 0) != (y < 0))) {
-        q = uhs_int_sub(q, 1);
-        r = uhs_int_add(r, y);
-      }
-      result = uhs_mk_int(rt, label == L_QUOT || label == L_DIV ? q : r);
-      break;
-    }
     case L_DDIV: {
       a = uhs_eval(rt,a);
       b = uhs_eval(rt,b);

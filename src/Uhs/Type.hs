@@ -149,10 +149,11 @@ data Evidence = Evidence
   , methodUses :: [(Span,String,Type)]
   , requirements :: [Requirement]
   , localContexts :: [(String,String)]
+  , localInts :: TypeEnv
   }
 
 emptyEvidence :: Bool -> Evidence
-emptyEvidence numbers = Evidence numbers [] [] []
+emptyEvidence numbers = Evidence numbers [] [] [] []
 
 data S = S Int Subst [(String, Int)] [(String, Alias)] RenTable Evidence
 
@@ -451,8 +452,11 @@ remember sp name ty = updateEvidence (\ev ->
       TFun arg _ | name == "fromEnum" -> NeedType arg:held
       TFun arg _ | name == "\0io:%" -> NeedType arg:held
       _ | name == "minBound" || name == "maxBound" -> NeedType ty:held
-      _ | take 8 name == "\0q:@ctx:" -> NeedType ty:held
+      -- A product of Num dictionaries is just as polymorphic as one.
+      -- Holding the whole recursive type would unify the helper's given
+      -- dictionary with concrete uses outside its lexical scope.
       _ | take 8 name == "\0q:@num:" -> held
+      _ | take 8 name == "\0q:@ctx:" -> if numericOnly (drop 3 name) then held else NeedType ty:held
       _ | isValueConstraint name -> case argumentAt (takeWhile (/= '\0') (drop 8 name)) ty of
         Just arg -> NeedType arg:held
         Nothing -> held
@@ -597,13 +601,20 @@ argumentAt (i:p) (TTuple xs) = case lookup i (zip ['0'..'9'] xs) of
   Nothing -> Nothing
 argumentAt _ _ = Nothing
 
--- Infer the hidden argument for an unsigned helper used at more than one
--- numeric type. The return type is preferred; recursively traversing the
--- first argument also covers callbacks and folds.
-numericPath :: Scheme -> Maybe String
-numericPath (Scheme qs ty) = case [v | v <- qs,numericId v,not (fractionalId v || integralId v)] of
-  [v] -> variablePath v ty
-  _ -> Nothing
+-- Each independent numeric variable needs its own dictionary. Reuse the
+-- same right-nested product as explicit constraints. In particular, a
+-- counter's default type says nothing about an accumulator's precision.
+numericFamily :: Scheme -> Maybe String
+numericFamily (Scheme qs ty) = case paths of
+  [] -> Nothing
+  _ -> Just (foldr1 (\a b -> "@ctx:" ++ a ++ "|" ++ b) paths)
+  where paths = ["@num:" ++ p | v <- qs,numericId v,not (fractionalId v || integralId v),
+                              Just p <- [variablePath v ty]]
+
+numericOnly :: String -> Bool
+numericOnly family
+  | take 10 family == "@ctx:@num:" = numericOnly (drop 1 (dropWhile (/= '|') family))
+  | otherwise = take 5 family == "@num:"
 
 variablePath :: Int -> Type -> Maybe String
 variablePath = locate
@@ -1309,7 +1320,7 @@ inferComponents top base open sigs table (component : rest) = do
   -- Open variables are already retained by the environment. Limit scans
   -- during generalisation to this SCC, then restore use order for rewriting.
   prior <- inspect evidenceOf
-  if top then updateEvidence (\ev -> emptyEvidence (overloadNumbers ev)) else pure ()
+  if top then updateEvidence (\ev -> (emptyEvidence (overloadNumbers ev)) { localInts = localInts ev }) else pure ()
   mapM_ (inferBinding active) decls
   resolved <- finaliseBinders open sigs pre
   let functions = [n | HsFunBind _ (HsMatch _ n (_:_) _:_) <- decls,not (n `elem` map fst sigs)]
@@ -1325,16 +1336,21 @@ inferComponents top base open sigs table (component : rest) = do
         -- callee is qualified on a later pass (for example, reads + (-1)).
         let key = if isQualifiedFunction n then dropWhile (/= '\0') (drop 3 n) else n
         if top || (isQualifiedFunction n && take 8 n /= "\0q:@num:") then pure () else
-          case (family,numericPath selected) of
-            (Just tag,Just path) -> recordLocal key ("@ctx:" ++ tag ++ "|@num:" ++ path)
+          case (family,numericFamily selected) of
+            (Just tag,Just numbers) -> recordLocal key ("@ctx:" ++ tag ++ "|" ++ numbers)
             (Just tag,Nothing) -> recordLocal key tag
-            (Nothing,Just path) | not (isQualifiedFunction n) -> recordLocal key ("@num:" ++ path)
+            (Nothing,Just numbers) | not (isQualifiedFunction n) -> recordLocal key numbers
             _ -> pure ()
         pure (n,selected)
       release binding = pure binding
   vals <- mapM release resolved
   if top then updateEvidence (\ev -> ev { methodUses = methodUses ev ++ methodUses prior,
-    localContexts = localContexts ev ++ localContexts prior, requirements = [] }) else pure ()
+    localContexts = localContexts ev ++ localContexts prior, requirements = [] }) else
+    -- Only closed machine signatures can authorize a local scalar entry.
+    -- Keep them out of the inference environment of subsequent modules.
+    case [b | b@(_,s) <- vals,intFunctionArity s > 0] of
+      [] -> pure ()
+      workers -> updateEvidence (\ev -> ev { localInts = workers ++ localInts ev })
   later <- inferComponents top (vals ++ base) (freeVarsEnv vals ++ open) sigs table rest
   pure (vals ++ later)
 

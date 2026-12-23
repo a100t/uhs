@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,503,330-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,019,625-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 132 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 144 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,56 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Current optimizer and measurements
+### Constructor elimination, local workers and deep evaluation
+
+`EGraph.unpack` removes a matched constructor when the first row demands
+the scrutinee and every possible result selects a simple row. The producer
+may contain Boolean decisions, but the rewrite may not copy a continuation.
+It preserves the left-to-right strictness mask, including discarded fields.
+The normal worker selector can then see the arithmetic across the old call.
+We also retain closed local Int signatures from inference for worker selection.
+`LocalNumbers` caught a separate overflow in both modes: two independent Num
+variables now get separate dictionaries even when one defaults to Int.
+
+The runtime's pending update stack now handles all seven binary Int
+arithmetic primitives. A redundant `seq` before arithmetic that demands
+the same operand first can use this stack too. `DeepDemand` tests long
+chains, callback recursion, negative divisors and unused division by zero.
+Koka 3.2.2 built from the unmodified checkout; native trees printed `42`,
+Node printed `hello from Koka`, and the invalid program failed at (2,17).
+
+`python test/throughput.py OLD ./uhs.exe --seed 82972 --samples 7 --ghc PATH_TO_GHC`
+compared the compiler at `6cedbc3` with this build, using the same new GCC
+`-O2` runtime for both. Median elapsed milliseconds including process startup,
+input `z`; ranges cover the three generated programs in each family. Full
+outputs also agreed for `!` and `A`. Cells are cumulative managed allocations
+from separate instrumented runs, not peak memory.
+
+| Family | Old ms | New ms | GHC -O2 ms | Old → new cells |
+| --- | ---: | ---: | ---: | ---: |
+| Constructor states | 103–135 | 11–12 | 32–33 | 886,853–1,245,733 → 31–32 |
+| Local closures | 68–81 | 8–9 | 22–31 | 438,818–439,446 → 31–32 |
+| Callbacks | 72–108 | 73–108 | 28–37 | 536,687–805,099 unchanged |
+| Lists | 68–81 | 70–92 | 30–35 | 765,428–788,631 unchanged |
+
+The six workers won on this sample; all six callback/list programs lost.
+The new standalone `EditDistance` and `MergeSort` workloads also lost:
+0.466/0.188 s vs GHC 0.048/0.049 s, medians of three runs at input `z`.
+Standalone compilation was 4.88/4.78 s vs 2.17/2.13 s, executables
+184,832/181,760 bytes vs 7,886,336/7,884,288 bytes.
+
+Additional local stress inputs 6 and 7 matched GHC. With a prebuilt runtime
+(one-time compilation excluded) they built in 2.29/2.77 s and ran in
+54.74/17.51 s vs GHC 10.89/4.72 s. Separate allocation probes reported
+3,800,005,264/18,744,920 bytes. Input 7 previously overflowed the Windows
+stack. Input 8 exceeded the 900 s limit before output comparison.
+
+`test/profile.py` reported 10,693 Haskell lines under `src`, a 4,642,816-byte
+compiler, and 72.78 s / 644.0 MiB peak working set to emit the compiler
+module (7,061,490 C bytes). `6cedbc3` used 55.89 s / 642.9 MiB in an earlier
+run. Load varied substantially; compiler size and memory remain concerns.
+
+### Earlier optimizer and measurements
 
 `EGraph.hs` builds an acyclic equality graph over each application region in
 renamed Core. It interns applications by the two child class IDs, keeps the

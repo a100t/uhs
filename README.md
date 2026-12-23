@@ -39,10 +39,13 @@ to `src/Uhs/`.
 | `emitModule` | `Emit.hs` starts at the renamed `main`, keeps reachable closures, and emits their C entries. `rt/uhs.h` defines the entry layout. `rt/rt.c` evaluates lazy values and runs IO. |
 
 For a first read, follow `--no-opt`. In optimized mode `EGraph.hs` compares
-equivalent expressions within one lexical scope. `Worker.hs` checks when
-integer arguments can be forced, `Kernel.hs` handles explicit strict loops,
-and `Fusion.hs` checks when a producer and consumer can share a single loop.
-The graph selects among these alternatives before C emission.
+equivalent expressions within one lexical scope. For example, it can pass
+fields straight from a small producer to a `case` branch, keeping strict
+fields in order and lazy fields shared. `Demand.hs` tracks the first
+argument a call must evaluate. `Worker.hs` checks closed local and top-level
+integer functions, `Kernel.hs` handles explicit strict loops, and `Fusion.hs`
+checks when a producer and consumer can share a loop. The graph selects
+among these alternatives before closure conversion and C emission.
 
 Three rules explain much of the code:
 

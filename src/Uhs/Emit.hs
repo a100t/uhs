@@ -53,8 +53,7 @@ emitModule mainName (LModule closures _ constructors) =
   let closureLabels = zip [1000 ..] closures
       closureAssoc =
         [ (name, (lbl, cl)) | (lbl, cl@(LClosure name _ _ _ _)) <- closureLabels ]
-      allConstructors = constructors ++ tupleConstructors constructors
-      constructorLabels = zip [1000 + length closures ..] allConstructors
+      constructorLabels = zip [1000 + length closures ..] constructors
       constructorAssoc =
         [ (name, (lbl, ci)) | (lbl, ci@(ConInfo name _ _ _)) <- constructorLabels ]
       env = ModEnv (indexNames closureAssoc) (indexNames constructorAssoc)
@@ -67,7 +66,7 @@ emitModule mainName (LModule closures _ constructors) =
           values = filter keep constructorLabels
           infos = concatMap emitClosureInfo functions ++ concatMap emitConstructorInfo values
           entries = map (emitClosure env) functions
-          entryCodes = validateArities closures allConstructors
+          entryCodes = validateArities closures constructors
                        >> sequence entries
       in case entryCodes of
         Left err -> Left err
@@ -140,14 +139,6 @@ validateArities closures constructors
   | any (\(ConInfo _ _ arity _) -> arity > 128) constructors =
       Left "backend: constructor arity exceeds the runtime limit of 128"
   | otherwise = Right ()
-
-tupleConstructors :: [ConInfo] -> [ConInfo]
-tupleConstructors constructors =
-  let nextTag = maximum (map (\(ConInfo _ tag _ _) -> tag) constructors) + 1
-  in [ ConInfo (tupleName arity) (nextTag + arity - 2) arity [0] | arity <- [2 .. 62] ]
-
-tupleName :: Int -> String
-tupleName arity = '(' : replicate (arity - 1) ',' ++ ")"
 
 emitClosureInfo :: (Int, LClosure) -> String
 emitClosureInfo (lbl, LClosure _ kind captures params _) =
@@ -374,19 +365,25 @@ workerCode reduction body = case body of
     (cb,y) <- workerValue b
     t <- workerCode reduction yes
     f <- workerCode reduction no
-    let cmp = if op == "/=" then "!=" else op
-    pure (ca ++ cb ++ "if (uhs_bits_to_i64(" ++ x ++ ") " ++ cmp ++ " uhs_bits_to_i64("
-      ++ y ++ ")) {\n" ++ t ++ "} else {\n" ++ f ++ "}\n")
+    pure (ca ++ cb ++ "if (" ++ comparison op x y ++ ") {\n" ++ t ++ "} else {\n" ++ f ++ "}\n")
   where
     accumulate term args = do
       (_,x) <- workerValue term
       jump <- workerTransfer args
       pure ("acc " ++ reduction ++ "= " ++ x ++ ";\n" ++ jump)
 
+comparison :: String -> String -> String -> String
+comparison op x y = "uhs_bits_to_i64(" ++ x ++ ") " ++ (if op == "/=" then "!=" else op) ++ " uhs_bits_to_i64(" ++ y ++ ")"
+
 workerValue :: IntTerm -> EM (String,String)
 workerValue term = case term of
   KSlot i -> pure ("",workerSlot i)
   KLit n -> pure ("","((uint64_t)(" ++ cIntLiteral n ++ "))")
+  KSelect op a b t f -> do
+    parts <- mapM workerValue [a,b,t,f]
+    case parts of
+      [("",x),("",y),("",yes),("",no)] -> pure ("","(" ++ comparison op x y ++ " ? " ++ yes ++ " : " ++ no ++ ")")
+      _ -> abort "backend: non-scalar conditional"
   KBin "mod" a (KLit m) -> do
     (code,x) <- workerValue a
     pure (code,"uhs_mod_positive(" ++ x ++ "," ++ show m ++ ")")

@@ -195,7 +195,8 @@ finishProgram optimize (Linked _ state env interfaces groups table) = do
   let live = liveProgram mainName core
       prelude = [(key,n) | Just (Interface items _) <- [lookup "Uhs.Base" interfaces],
                   Export 'v' n key _ _ <- items,n `elem` ["take","last","drop"]]
-  LModule closures tops cons <- phase "CORE" (if optimize then optimizeModule prelude (TypeInfo env) ds live else closureConvert live)
+      types = TypeInfo (localInts (evidenceOf state) ++ env)
+  LModule closures tops cons <- phase "CORE" (if optimize then optimizeModule prelude types ds live else closureConvert live)
   native <- phase "CORE" (foreignClosures ds)
   code <- phase "CODEGEN" (emitModule mainName (LModule (native ++ closures) tops cons))
   pure (if platform then platformFlag ++ code else code)

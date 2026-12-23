@@ -258,7 +258,7 @@ argumentPath name ty = case ty of
       Nothing -> prependPath r (argumentPath name b)
 
 linkUnit :: Linked -> HsModule -> Either String Linked
-linkUnit (Linked freshId0 (S next sub kinds aliases _ _) env interfaces groups _) unit@(HsModule _ _ exports imports original) = do
+linkUnit (Linked freshId0 (S next sub kinds aliases _ prior) env interfaces groups _) unit@(HsModule _ _ exports imports original) = do
   let modules = [n | HsImport _ _ n _ _ <- imports]
       foreignNames = any (\n -> take 7 n == "Foreign" || take 18 n == "Control.Concurrent" || n `elem` ["Text.Printf","Debug.Trace","Data.IORef"]) modules
   let m = unitName unit
@@ -349,7 +349,7 @@ linkUnit (Linked freshId0 (S next sub kinds aliases _ _) env interfaces groups _
       inferPass previous = do
         (decls,bindings,names,limit) <- phase "RENAME" (renameWith previous)
         let infer extra ev = runPass (inferUnit (collections ++ extra ++ base) decls (lookup "main" bindings))
-                               (S next sub kinds aliases names ev)
+                               (S next sub kinds aliases names (ev { localInts = localInts prior }))
             overloaded = infer overloadedEnv (emptyEvidence True)
             checked = if preferNumeric then overloaded else case infer [] (emptyEvidence False) of
               Right result -> Right result
@@ -360,9 +360,7 @@ linkUnit (Linked freshId0 (S next sub kinds aliases _ _) env interfaces groups _
         let req = actionRequirements st
             inferOne scheme = case inferredAction req scheme of
               Just tag -> Just tag
-              Nothing -> if not numeric then Nothing else case numericPath scheme of
-                Just path -> Just ("@num:" ++ path)
-                Nothing -> Nothing
+              Nothing -> if numeric then numericFamily scheme else Nothing
             equations = indexNames [(n,()) | HsFunBind _ (HsMatch _ n (_:_) _:_) <- decls]
             schemes = indexNames bs
             added = localContexts (evidenceOf st) ++ (if not numeric && null req then [] else [(source,tag) | (source,key) <- bindings,

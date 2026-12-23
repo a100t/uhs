@@ -26,6 +26,7 @@ selectExact name params expr = case selectWorker name params (lower expr) of
     clause c = c
     operations = [("\0io:integerAdd","+"),("\0io:integerSub","-"),("\0io:integerMul","*"),("\0io:integerMod","mod")]
     simple (KCall _) = False
+    simple (KSelect _ _ _ _ _) = False
     simple (KBin op a b) = op `elem` ["+","-","*","mod"] && simple a && simple b
     simple _ = True
     valid (KReturn (KCall args)) = all simple args
@@ -48,6 +49,7 @@ demanded body i = case body of
       KLit _ -> False
       KBin _ a b -> uses a || uses b
       KCall args -> any uses args
+      KSelect _ a b t f -> uses a || uses b || (uses t && uses f)
 
 workerBody :: String -> [String] -> Expr -> Either () IntBody
 workerBody self params (Match scruts clauses) = do
@@ -96,10 +98,14 @@ lowerBody :: String -> Int -> [(String,Int)] -> Expr -> Either () IntBody
 lowerBody self arity env expr = case expr of
   Match [g] [Clause [PCon "True" []] (Body yes),Clause [PCon "False" []] (Body no)] ->
     lowerTest self arity env g (lowerBody self arity env yes) (lowerBody self arity env no)
-  Let [Bind n rhs] (App (App (Var "seq") (Var v)) next) | n == v -> do
+  -- Follow seq order, even within a group. The term checker sees only
+  -- preceding slots, so cycles and dependencies on later values fail.
+  Let bs (App (App (Var "seq") (Var n)) next)
+    | Just rhs <- lookup n [(v,e) | Bind v e <- bs] -> do
     value <- lowerTerm self arity env rhs
     let slot = length env + 1
-    body <- lowerBody self arity ((n,slot):env) next
+        rest = [b | b@(Bind v _) <- bs,v /= n]
+    body <- lowerBody self arity ((n,slot):env) (if null rest then next else Let rest next)
     pure (KLet slot value body)
   _ -> fmap KReturn (lowerTerm self arity env expr)
 
@@ -117,7 +123,17 @@ lowerTerm self arity env = term
       x <- term a
       y <- term b
       pure (KBin op x y)
+    -- A C conditional can keep both alternatives lazy only when neither
+    -- needs statement-level code (in particular, a recursive continuation).
+    term (Match [g] [Clause [PCon "True" []] (Body a),Clause [PCon "False" []] (Body b)]) = do
+      choice <- lowerTest self arity env g (fmap KReturn (term a)) (fmap KReturn (term b))
+      case choice of
+        KIf op x y (KReturn t) (KReturn f) | all simple [x,y,t,f] -> Right (KSelect op x y t f)
+        _ -> Left ()
     term e = call e []
+    simple (KCall _) = False
+    simple (KBin _ a b) = simple a && simple b
+    simple _ = True
     call (App f a) args = call f (a:args)
     call (Var name) args | name == self && length args == arity = fmap KCall (mapM term args)
     call _ _ = Left ()
