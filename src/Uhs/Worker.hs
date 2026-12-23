@@ -1,13 +1,13 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, workerPlan, workerRefs, selectExact, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, workerPlan, workerRefs, scalarLeaf, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
 import Uhs.Index
 
 data Target = Target String Int (Names Int)
 
--- The empty name denotes a self-call. Only terminal workers (no outgoing
--- edges at all) can become direct callees, so native stack depth is bounded.
+-- The empty name denotes a self-call. A direct callee can jump back to
+-- its entry but cannot call out or save a continuation on the RTS stack.
 workerRefs :: IntBody -> [String]
 workerRefs (KReturn x) = refs x
 workerRefs (KLet _ x next) = refs x ++ workerRefs next
@@ -20,20 +20,50 @@ refs (KBin _ x y) = refs x ++ refs y
 refs (KSelect _ x y t f) = concatMap refs [x,y,t,f]
 refs _ = []
 
+scalarLeaf :: IntBody -> Bool
+scalarLeaf (KReturn (KCall xs)) = all (null . refs) xs
+scalarLeaf (KReturn x) = null (refs x)
+scalarLeaf (KLet _ x next) = null (refs x) && scalarLeaf next
+scalarLeaf (KIf _ x y t f) = null (refs x) && null (refs y) && scalarLeaf t && scalarLeaf f
+
 -- If an argument is only conditionally demanded, specialize the loop only
 -- for inputs that are already values. Every transition must then be total:
 -- no suspended calls except the tail transfer itself.
 workerPlan :: Names Int -> String -> [String] -> Expr -> Maybe (Bool,IntBody)
 workerPlan known name params expr = case workerBody (Target name (length params) known) params expr of
-  Right body | all (demanded body) [1..length params] -> Just (True,body)
-             | "" `elem` workerRefs body && safe body -> Just (False,body)
+  Right body | not (defined [] body) -> Nothing
+             | all (demanded body) [1..length params] -> Just (True,body)
+             | "" `elem` workerRefs body && scalarLeaf body -> Just (False,body)
   _ -> Nothing
+
+-- Slot numbers refer to immutable values within one worker iteration.
+-- An equation that failed a zero pattern supplies the same fact as an
+-- explicit comparison. No assumption crosses a call or the loop back edge.
+defined :: [Int] -> IntBody -> Bool
+defined facts (KReturn x) = valid facts x
+defined facts (KLet _ x next) = valid facts x && defined facts next
+defined facts (KIf op a b t f) = valid facts a && valid facts b &&
+  branch defined facts op a b t f
+
+branch :: ([Int] -> a -> Bool) -> [Int] -> String -> IntTerm -> IntTerm -> a -> a -> Bool
+branch check facts op x y yes no = case (x,y) of
+  (KSlot i,KLit 0) -> nonzero i
+  (KLit 0,KSlot i) -> nonzero i
+  _ -> check facts yes && check facts no
   where
-    total x = not ("" `elem` refs x)
-    safe (KReturn (KCall xs)) = all total xs
-    safe (KReturn x) = total x
-    safe (KLet _ x next) = total x && safe next
-    safe (KIf _ x y t f) = total x && total y && safe t && safe f
+    nonzero i = if op `elem` ["/=","<",">"] then check (i:facts) yes && check facts no
+                else check facts yes && check (i:facts) no
+
+valid :: [Int] -> IntTerm -> Bool
+valid facts (KCall xs) = all (valid facts) xs
+valid facts (KDirect _ xs) = all (valid facts) xs
+valid facts (KSelect op a b t f) = valid facts a && valid facts b && branch valid facts op a b t f
+valid facts (KBin op a b) = valid facts a && valid facts b &&
+  (op `elem` ["+","-","*"] || case b of
+    KLit n -> n /= 0
+    KSlot i -> i `elem` facts
+    _ -> False)
+valid _ _ = True
 
 -- The graph has already checked the complete Int signature and arity.
 selectWorker :: String -> [String] -> Expr -> Maybe IntBody
@@ -59,7 +89,8 @@ selectExact name params expr = case selectWorker name params (lower expr) of
     operations = [("\0io:integerAdd","+"),("\0io:integerSub","-"),("\0io:integerMul","*"),("\0io:integerMod","mod")]
     simple (KCall _) = False
     simple (KSelect _ _ _ _ _) = False
-    simple (KBin op a b) = op `elem` ["+","-","*","mod"] && simple a && simple b
+    simple (KBin "mod" a (KLit m)) = m > 0 && simple a
+    simple (KBin op a b) = op `elem` ["+","-","*"] && simple a && simple b
     simple _ = True
     valid (KReturn (KCall args)) = all simple args
     valid (KReturn v) = simple v
@@ -133,7 +164,8 @@ lowerBody target env expr = case expr of
   -- Follow seq order, even within a group. The term checker sees only
   -- preceding slots, so cycles and dependencies on later values fail.
   Let bs (App (App (Var "seq") (Var n)) next)
-    | Just rhs <- lookup n [(v,e) | Bind v e <- bs] -> do
+    | Just rhs <- lookup n [(v,e) | Bind v e <- bs],
+      not (any (`elem` [v | Bind v _ <- bs]) (freeVarsExpr rhs)) ->
       bind True n rhs [b | b@(Bind v _) <- bs,v /= n] next
   Let (Bind n rhs:bs) next -> bind False n rhs bs next
   _ -> fmap KReturn (lowerTerm target env expr)
@@ -152,10 +184,7 @@ lowerTerm target@(Target self arity known) env = term
     term (Var name) = case lookup name env of
       Just i -> Right (KSlot i)
       Nothing -> Left ()
-    term (App (App (Var op) x) (Lit (LInt d))) | op `elem` ["div","mod","quot","rem"] && d > 0 = do
-      a <- term x
-      pure (KBin op a (KLit d))
-    term (App (App (Var op) a) b) | op `elem` ["+","-","*"] = do
+    term (App (App (Var op) a) b) | op `elem` ["+","-","*","div","mod","quot","rem"] = do
       x <- term a
       y <- term b
       pure (KBin op x y)

@@ -10,7 +10,7 @@ import Uhs.Index
 import Uhs.Kernel (kernelPlans)
 import Uhs.Static (versions)
 import Uhs.Type (TypeInfo(..), Scheme(..), Type(..), intFunctionArity)
-import Uhs.Worker (selectWorker, workerPlan, workerRefs, selectExact, affineLoop, quadratic)
+import Uhs.Worker (selectWorker, workerPlan, scalarLeaf, selectExact, affineLoop, quadratic)
 
 -- All rule families share the same extractor. Cost is in relative units,
 -- with stable ties so a neutral expansion never displaces the input.
@@ -34,7 +34,7 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
     terminals = indexNames [(n,(length args,entry)) | Bind n rhs@(Lam _ _) <- optimized,
       Just sig <- [findName n types],intFunctionArity sig > 0,
       (args,body) <- [lambdaSpine rhs],Just entry@(Replace (LWorker w Nothing)) <- [choose Vacant n args body],
-      null (workerRefs w)]
+      scalarLeaf w]
     known = indexNames [(n,k) | Bind n _ <- optimized,Just (k,_) <- [findName n terminals]]
     select n args body = case findName n terminals of
       Just (_,entry) -> Just entry

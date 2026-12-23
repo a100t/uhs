@@ -1285,17 +1285,8 @@ static W uhs_int_binary(UhsRT *rt, int op, W a, W b) {
   if (!uhs_is_int_value(a) || !uhs_is_int_value(b)) uhs_die("expected Int");
   x = uhs_int_value(a);
   y = uhs_int_value(b);
-  if (op >= L_DIV) {
-    int64_t q, r;
-    if (!y) uhs_die("integer division by zero");
-    if (x == INT64_MIN && y == -1) { q = x; r = 0; }
-    else { q = x / y; r = x % y; }
-    if ((op == L_DIV || op == L_MOD) && r && ((r < 0) != (y < 0))) {
-      q = uhs_int_sub(q,1);
-      r = uhs_int_add(r,y);
-    }
-    return uhs_mk_int(rt, op == L_QUOT || op == L_DIV ? q : r);
-  }
+  if (op >= L_DIV) return uhs_mk_int(rt,uhs_bits_to_i64(
+      uhs_division(x,y,op == L_DIV || op == L_MOD,op == L_MOD || op == L_REM)));
   return uhs_mk_int(rt, op == L_ADD ? uhs_int_add(x, y) :
                         op == L_SUB ? uhs_int_sub(x, y) : uhs_int_mul(x, y));
 }

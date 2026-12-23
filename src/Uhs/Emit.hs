@@ -403,10 +403,10 @@ workerValue term = case term of
     case parts of
       [("",x),("",y),("",yes),("",no)] -> pure ("","(" ++ comparison op x y ++ " ? " ++ yes ++ " : " ++ no ++ ")")
       _ -> abort "backend: non-scalar conditional"
-  KBin "mod" a (KLit m) -> do
+  KBin "mod" a (KLit m) | m > 0 -> do
     (code,x) <- workerValue a
     pure (code,"uhs_mod_positive(" ++ x ++ "," ++ show m ++ ")")
-  KBin op a (KLit m) | op `elem` ["div","quot","rem"] -> do
+  KBin op a (KLit m) | m > 0 && op `elem` ["div","quot","rem"] -> do
     (code,x) <- workerValue a
     let signed = "uhs_bits_to_i64(" ++ x ++ ")"
         expr = if op == "div" then "uhs_div_positive(" ++ x ++ "," ++ show m ++ ")"
@@ -415,7 +415,10 @@ workerValue term = case term of
   KBin op a b -> do
     (ca,x) <- workerValue a
     (cb,y) <- workerValue b
-    pure (ca ++ cb,"(" ++ x ++ " " ++ op ++ " " ++ y ++ ")")
+    let flag yes = if yes then ",1" else ",0"
+        division = "uhs_division(uhs_bits_to_i64(" ++ x ++ "),uhs_bits_to_i64(" ++ y ++ ")"
+          ++ flag (op == "div" || op == "mod") ++ flag (op == "rem" || op == "mod") ++ ")"
+    pure (ca ++ cb,if op `elem` ["+","-","*"] then "(" ++ x ++ " " ++ op ++ " " ++ y ++ ")" else division)
   KCall args -> do
     jump <- workerTransfer args
     label <- freshLabel

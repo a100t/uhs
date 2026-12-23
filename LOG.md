@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,191,523-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,212,663-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 147 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 148 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,31 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Large-heap working set
+### Guarded division and nested loops
+
+The worker checker propagates nonzero facts down both kinds of conditional
+and through fall-through equations. Each iteration starts with no facts.
+Runtime divisors require a proof on the path using them. The same signed
+C99 division helper serves the boxed and unboxed entries. Strict workers
+may now call other workers whose only recursion is a tail transfer, so the
+native call graph stays acyclic. Binding groups can expose a prerequisite
+before lowering a dependent strict binding.
+
+`GuardedDivision` covers both signs, zero, skipped division, nested calls
+and the loop back edge. Six more batches of 48 generated expressions
+(seed 9170) passed the development parity matrix. `Quantize` at input `z`
+went from 2,525,593 cells to 27 and 298 ms to 27 ms on the same split
+runtime, compared to 56 ms for GHC. These short timings include startup.
+
+`test/stress.py` with five samples, `--runtime uhs-rt.o --allocations`,
+matched all 15 programs. Input 6 dropped from 135,000,222 cells at `88330de`
+to 220 (5,216 bytes), running in 6.25 s vs GHC 8.70 s. Input 5 dropped
+from 500,428 cells to 427. Four losses remain: 7 (14.46 vs 4.13 s),
+8 (7.76 vs 1.11 s), edit distance (462 vs 43 ms) and merge sort (200 vs
+59 ms). `test/profile.py` reported 10,982 Haskell lines, a 4,762,624-byte
+compiler and 69.33 s / 659.8 MiB peak for `--emit-module` on `src/Main.hs`.
+
+### Large-heap working set (`88330de`)
 
 Above a 64 MiB semispace the collector grows by half and frees the
 inactive space after copying. Small heaps keep both buffers and double on

@@ -255,6 +255,17 @@ static inline uint64_t uhs_div_positive(uint64_t bits, int64_t m) {
   return (uint64_t)(x/m) - (x%m < 0);
 }
 
+/* C99 truncates towards zero. Haskell div/mod round down instead. Handle
+   the one overflowing signed division before either C operator is used. */
+static inline uint64_t uhs_division(int64_t x, int64_t y, int floor_div, int remainder) {
+  if (!y) uhs_die("integer division by zero");
+  if (y == -1) return remainder ? 0 : 0-(uint64_t)x;
+  int64_t r = x % y;
+  int adjust = floor_div && r != 0 && ((r < 0) != (y < 0));
+  if (remainder) return (uint64_t)r + (adjust ? (uint64_t)y : 0);
+  return (uint64_t)(x / y) - (uint64_t)adjust;
+}
+
 static inline uint64_t uhs_abs_bits(uint64_t bits) {
   return uhs_bits_to_i64(bits) < 0 ? 0-bits : bits;
 }
