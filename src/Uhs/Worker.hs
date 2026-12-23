@@ -1,10 +1,10 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, workerPlan, workerRefs, scalarLeaf, selectExact, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, workerPlan, predicatePlan, workerRefs, scalarLeaf, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
 import Uhs.Index
 
-data Target = Target String Int (Names Int)
+data Target = Target String Int (Names Int) Bool
 
 -- The empty name denotes a self-call. A direct callee can jump back to
 -- its entry but cannot call out or save a continuation on the RTS stack.
@@ -30,11 +30,30 @@ scalarLeaf (KIf _ x y t f) = null (refs x) && null (refs y) && scalarLeaf t && s
 -- for inputs that are already values. Every transition must then be total:
 -- no suspended calls except the tail transfer itself.
 workerPlan :: Names Int -> String -> [String] -> Expr -> Maybe (Bool,IntBody)
-workerPlan known name params expr = case workerBody (Target name (length params) known) params expr of
+workerPlan known name params expr = case workerBody (Target name (length params) known False) params expr of
   Right body | not (defined [] body) -> Nothing
              | all (demanded body) [1..length params] -> Just (True,body)
              | "" `elem` workerRefs body && scalarLeaf body -> Just (False,body)
   _ -> Nothing
+
+-- Predicate results are bits only inside the worker. Accept tail calls,
+-- never recursive results in numeric expressions. An executed comparison
+-- can use the checked runtime division even without a nonzero proof, but
+-- only after the entry has verified every input is already a value. Let
+-- bindings and loop arguments still require total operations.
+predicatePlan :: String -> [String] -> Expr -> Maybe Entry
+predicatePlan name params expr = case workerBody (Target name (length params) Vacant True) params expr of
+  Right body | scalarLeaf body && safe body ->
+    if defined [] body && all (demanded body) [1..length params]
+      then Just (Replace (LWorker True body Nothing))
+      else if "" `elem` workerRefs body then Just (Guarded True body) else Nothing
+  _ -> Nothing
+  where
+    safe (KReturn (KCall xs)) = all (valid []) xs
+    safe (KReturn (KLit n)) = n == 0 || n == 1
+    safe (KReturn _) = False
+    safe (KIf _ _ _ t f) = safe t && safe f
+    safe (KLet _ x next) = valid [] x && safe next
 
 -- Slot numbers refer to immutable values within one worker iteration.
 -- An equation that failed a zero pattern supplies the same fact as an
@@ -158,7 +177,11 @@ lowerTest target env (App (App (Var op) a) b) yes no
 lowerTest _ _ _ _ _ = Left ()
 
 lowerBody :: Target -> [(String,Int)] -> Expr -> Either () IntBody
-lowerBody target env expr = case expr of
+lowerBody target@(Target _ _ _ predicate) env expr = case expr of
+  Var "True" | predicate -> yes
+  Var "False" | predicate -> no
+  App (App (Var op) _) _ | predicate && op `elem` ["==","/=","<","<=",">",">="] ->
+    lowerTest target env expr yes no
   Match [g] [Clause [PCon "True" []] (Body yes),Clause [PCon "False" []] (Body no)] ->
     lowerTest target env g (lowerBody target env yes) (lowerBody target env no)
   -- Follow seq order, even within a group. The term checker sees only
@@ -170,6 +193,8 @@ lowerBody target env expr = case expr of
   Let (Bind n rhs:bs) next -> bind False n rhs bs next
   _ -> fmap KReturn (lowerTerm target env expr)
   where
+    yes = Right (KReturn (KLit 1))
+    no = Right (KReturn (KLit 0))
     bind strict n rhs rest next = do
       value <- lowerTerm target env rhs
       let slot = length env + 1
@@ -178,7 +203,7 @@ lowerBody target env expr = case expr of
         then pure (KLet slot value body) else Left ()
 
 lowerTerm :: Target -> [(String,Int)] -> Expr -> Either () IntTerm
-lowerTerm target@(Target self arity known) env = term
+lowerTerm target@(Target self arity known _) env = term
   where
     term (Lit (LInt n)) = Right (KLit n)
     term (Var name) = case lookup name env of

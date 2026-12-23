@@ -81,7 +81,7 @@ emitModule mainName (LModule closures _ constructors) =
             , concatMap declareBuiltin fastBuiltins
             , infos
             , concat [workerSignature lbl (length params) ++ ";\n"
-                     | (lbl,LClosure _ _ _ params (LWorker _ _)) <- functions]
+                     | (lbl,LClosure _ _ _ params (LWorker _ _ _)) <- functions]
             , concat codes
             , invoke
             , "void uhs_scan_frames(UhsRT *rt, void (*visit)(W *)) {"
@@ -109,7 +109,8 @@ reachable env mainName = visit Vacant [mainName]
       LVar "otherwise" -> ["True"]
       LVar n -> [n]
       LLit _ -> []
-      LWorker w fallback -> filter (/="") (workerRefs w) ++ maybe [] symbols fallback
+      LWorker predicate w fallback -> (if predicate then ["True","False"] else []) ++
+        filter (/="") (workerRefs w) ++ maybe [] symbols fallback
       LChecked _ fallback -> symbols fallback
       LKernel _ _ -> []
       LForeign _ _ _ -> []
@@ -265,8 +266,8 @@ emitClosure _ (lbl,LClosure _ LFun [] params (LKernel kinds code)) =
         ++ (if d then "uhs_force_double" else "uhs_force_bits") ++ "(rt," ++ temp (i+1) ++ ");\n"
       body = concatMap load (zip [0..] kinds) ++ "for (;;) {\n" ++ code ++ "}\n"
   in Right (makeEntry lbl 0 count (count+1) 0 body)
-emitClosure env (lbl,LClosure _ LFun [] params (LWorker body fallback)) =
-  emitWorker env lbl params body fallback
+emitClosure env (lbl,LClosure _ LFun [] params (LWorker predicate body fallback)) =
+  emitWorker env lbl params predicate body fallback
 emitClosure env closure = emitClosureWithBindings env closure
 
 -- Keep the regular entry ABI for higher-order uses and partial application.
@@ -276,8 +277,8 @@ workerSignature :: Int -> Int -> String
 workerSignature lbl n = "static uint64_t k" ++ show lbl ++ "(UhsRT *rt"
   ++ concat [",uint64_t x" ++ show i | i <- [1..n]] ++ ")"
 
-emitWorker :: ModEnv -> Int -> [String] -> IntBody -> Maybe LExpr -> Either String String
-emitWorker env lbl params body fallback = case runPass (workerCode reduction body) (ES (1 + slots body) 1 (closureTable env)) of
+emitWorker :: ModEnv -> Int -> [String] -> Bool -> IntBody -> Maybe LExpr -> Either String String
+emitWorker env lbl params predicate body fallback = case runPass (workerCode reduction body) (ES (1 + slots body) 1 (closureTable env)) of
   Left err -> Left err
   Right (code, ES count labels _) ->
     let vars = [1..n]
@@ -297,7 +298,12 @@ emitWorker env lbl params body fallback = case runPass (workerCode reduction bod
           ]
         load = concat ["uint64_t a" ++ show i ++ " = uhs_force_bits(rt," ++ temp i ++ ");\n" | i <- vars]
         call = "k" ++ show lbl ++ "(rt" ++ concat [",a" ++ show i | i <- vars] ++ ")"
-        entry = load ++ "t[0] = uhs_mk_int(rt,uhs_bits_to_i64(" ++ call ++ "));\n"
+        con key = case findName key (constructorTable env) of
+          Just (i,_) -> "(W)&" ++ dataNodeName i
+          Nothing -> error "missing builtin Boolean constructor"
+        boxed = if predicate then call ++ " ? " ++ con "True" ++ " : " ++ con "False"
+                else "uhs_mk_int(rt,uhs_bits_to_i64(" ++ call ++ "))"
+        entry = load ++ "t[0] = " ++ boxed ++ ";\n"
     in case fallback of
       Nothing -> Right (worker ++ makeEntry lbl 0 n (n+1) 0 entry)
       Just lazy -> do
@@ -394,7 +400,7 @@ workerValue term = case term of
     cs <- inspect (\(ES _ _ entries) -> entries)
     values <- mapM workerValue args
     case findName name cs of
-      Just (lbl,LClosure _ LFun [] ps (LWorker _ Nothing))
+      Just (lbl,LClosure _ LFun [] ps (LWorker False _ Nothing))
         | length ps == length args && all (null . fst) values ->
           pure ("","k" ++ show lbl ++ "(rt" ++ concat [',':x | (_,x) <- values] ++ ")")
       _ -> abort "backend: invalid scalar call target"
@@ -597,7 +603,7 @@ emitIn tail env bindings expr = case expr of
     -- Dead locals must not keep the previous iteration's graph alive.
     code <- arguments env bindings args
     pure (code ++ "  UHS_RECUR(" ++ show first ++ "," ++ show (length args) ++ ");\n",0)
-  LWorker _ _ -> abort "backend: nested scalar worker"
+  LWorker _ _ _ -> abort "backend: nested scalar worker"
   LChecked _ _ -> abort "backend: nested checked worker"
   LKernel _ _ -> abort "backend: nested scalar kernel"
   LForeign _ _ _ -> abort "backend: nested foreign entry"
@@ -631,7 +637,7 @@ emitKnown _ env bs "\0polyRange" [lo,hi,LLit (LInt p),LLit (LInt q),LLit (LInt r
     ++ "  " ++ temp result ++ "=uhs_mk_int(rt,uhs_bits_to_i64(sum)); }\n", result)
 emitKnown tail env bs "\0sumMapRange" args@[LVar f,lo,hi] =
   case findName f (closureTable env) of
-    Just (lbl,LClosure _ LFun [] [_] (LWorker _ Nothing)) -> do
+    Just (lbl,LClosure _ LFun [] [_] (LWorker False _ Nothing)) -> do
       (a,x) <- emitExpr env bs lo
       (b,y) <- emitExpr env bs hi
       result <- freshTemp
@@ -781,7 +787,7 @@ emitLet tail env bindings binds body = do
     share _ = False
     closed (LApp f (LLit (LInt _))) n = closed f (n+1)
     closed (LVar f) n = case findName f (closureTable env) of
-      Just (_,LClosure _ LFun [] ps (LWorker _ Nothing)) -> length ps == n
+      Just (_,LClosure _ LFun [] ps (LWorker False _ Nothing)) -> length ps == n
       _ -> False
     closed _ _ = False
     fillBind bs (result, LBind _ _ _ captures) = storeFields result (map (resolveCaptured bs) captures)

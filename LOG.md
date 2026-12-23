@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,212,663-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,236,507-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 148 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 149 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,21 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Guarded division and nested loops
+### Scalar predicates
+
+Monomorphic functions from Int arguments to Bool can now keep the result
+as a bit inside the worker and return a normal constructor at the entry.
+`ScalarPredicates` covers conditional demand, unused zero divisors, partial
+application and recursion. The guarded path inspects argument tags without
+forcing them. It permits checked division in executed comparisons, while
+loop arguments and local values still need a proof of defined arithmetic.
+
+With five samples and the prebuilt runtime, input 7 went from 14.46 s at
+`247cd30` to 1.25 s (GHC -O2: 3.63 s) with unchanged allocation counts.
+Input 8 still took 7.09 s vs 1.04 s for GHC. The C-built compiler measured
+4,776,448 bytes; self-emission used 58.73 s and 660.8 MiB peak working set.
+
+### Guarded division and nested loops (`247cd30`)
 
 The worker checker propagates nonzero facts down both kinds of conditional
 and through fall-through equations. Each iteration starts with no facts.

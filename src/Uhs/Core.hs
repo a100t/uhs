@@ -85,7 +85,7 @@ data LClosure = LClosure String LKind [String] [String] LExpr
 
 data LKind = LFun | LThunk
 
-data Entry = Replace LExpr | Checked IntBody | Guarded IntBody
+data Entry = Replace LExpr | Checked IntBody | Guarded Bool IntBody
 
 data LExpr
   = LVar String
@@ -100,7 +100,7 @@ data LExpr
   | LStrict String LExpr LExpr
   | LScalar [String] IntTerm -- demanded, straight-line integer expression
   | LMatch [LExpr] [LClause]
-  | LWorker IntBody (Maybe LExpr) -- optional lazy entry for unevaluated inputs
+  | LWorker Bool IntBody (Maybe LExpr) -- Bool result flag, optional lazy fallback
   | LChecked IntBody LExpr
   | LKernel [Bool] String
   | LForeign String [NativeType] NativeType
@@ -600,7 +600,7 @@ convertTopBind select (Bind name expr) = case expr of
       Nothing -> convertExpr params body
       Just (Replace worker) -> pure worker
       Just (Checked worker) -> fmap (LChecked worker) (convertExpr params body)
-      Just (Guarded worker) -> fmap (LWorker worker . Just) (convertExpr params body)
+      Just (Guarded predicate worker) -> fmap (LWorker predicate worker . Just) (convertExpr params body)
     addFunction name name [] params body'
   _ -> do
     body' <- convertExpr [] expr
@@ -631,7 +631,7 @@ addFunction name label captured params body = do
     loop (LLet bs e) = LLet bs (loop e)
     loop (LStrict n x e) = LStrict n x (loop e)
     loop (LChecked w e) = LChecked w (loop e)
-    loop (LWorker w (Just e)) = LWorker w (Just (loop e))
+    loop (LWorker p w (Just e)) = LWorker p w (Just (loop e))
     loop e = e
     clause (LClause ps (LBody e)) = LClause ps (LBody (loop e))
     clause (LClause ps (LGuards gs)) = LClause ps (LGuards [(g,loop e) | (g,e) <- gs])

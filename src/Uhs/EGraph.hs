@@ -10,7 +10,7 @@ import Uhs.Index
 import Uhs.Kernel (kernelPlans)
 import Uhs.Static (versions)
 import Uhs.Type (TypeInfo(..), Scheme(..), Type(..), intFunctionArity)
-import Uhs.Worker (selectWorker, workerPlan, scalarLeaf, selectExact, affineLoop, quadratic)
+import Uhs.Worker (selectWorker, workerPlan, predicatePlan, scalarLeaf, selectExact, affineLoop, quadratic)
 
 -- All rule families share the same extractor. Cost is in relative units,
 -- with stable ties so a neutral expansion never displaces the input.
@@ -33,7 +33,7 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
     -- *selected* entry: fusion and affine alternatives have different ABIs.
     terminals = indexNames [(n,(length args,entry)) | Bind n rhs@(Lam _ _) <- optimized,
       Just sig <- [findName n types],intFunctionArity sig > 0,
-      (args,body) <- [lambdaSpine rhs],Just entry@(Replace (LWorker w Nothing)) <- [choose Vacant n args body],
+      (args,body) <- [lambdaSpine rhs],Just entry@(Replace (LWorker False w Nothing)) <- [choose Vacant n args body],
       scalarLeaf w]
     known = indexNames [(n,k) | Bind n _ <- optimized,Just (k,_) <- [findName n terminals]]
     select n args body = case findName n terminals of
@@ -44,6 +44,7 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
           sig = findName n types
           arity = maybe 0 intFunctionArity sig
           exact = Scheme [] (foldr (\_ -> TFun (TCon "Integer")) (TCon "Integer") args)
+          predicate = Scheme [] (foldr (\_ -> TFun (TCon "Int")) (TCon "Bool") args)
           sameType (Scheme [] a) (Scheme [] b) = a == b
           sameType _ _ = False
           -- Kernel plans describe individual source equations. Only the
@@ -52,8 +53,9 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
           workers = [w | arity > 0,arity == length args,Just w <- [workerPlan calls n args body]]
           candidates = Choice 100 Nothing :
             [Choice 8 (Just (Replace (LKernel kinds code))) | single, Just (kinds,code) <- [findName n plans]] ++
-            [Choice 6 (Just (Replace (LWorker w Nothing))) | (True,w) <- workers] ++
-            [Choice 10 (Just (Guarded w)) | (False,w) <- workers] ++
+            [Choice 6 (Just (Replace (LWorker False w Nothing))) | (True,w) <- workers] ++
+            [Choice 10 (Just (Guarded False w)) | (False,w) <- workers] ++
+            [Choice 7 (Just entry) | Just s <- [sig],sameType s predicate,Just entry <- [predicatePlan n args body]] ++
             [Choice 1 (Just (Replace e)) | arity == 2,(True,w) <- workers,Just e <- [affineLoop w]] ++
             [Choice 3 (Just (Replace e)) | arity == 1,Just source <- [findName n originals],Just e <- [fused source]] ++
             [Choice 12 (Just (Checked w)) | Just s <- [sig],sameType s exact,Just w <- [selectExact n args body]]
