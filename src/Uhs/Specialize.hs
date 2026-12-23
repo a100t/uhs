@@ -674,6 +674,16 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
                 not (stackFunction key)]
     unpackContext sp key ty = unpack sp (HsVar sp [dictArg key]) (qualifiedFamily key) ty
     splitContext family = (takeWhile (/= '|') (drop 5 family),drop 1 (dropWhile (/= '|') family))
+    -- Reassembling two halves of a given context introduces a chain of
+    -- projections on recursive calls. Only cancel compiler-built products
+    -- from the same dictionary path, never a possibly bottom source pair.
+    pairContext sp (HsApp _ (HsVar _ ["fst"]) a) (HsApp _ (HsVar _ ["snd"]) b)
+      | samePath a b = a
+    pairContext sp a b = HsTuple sp [a,b]
+    samePath (HsVar _ [x]) (HsVar _ [y]) = x == y && take 12 x == "\0dictionary:"
+    samePath (HsApp _ (HsVar _ [f]) x) (HsApp _ (HsVar _ [g]) y) =
+      f == g && (f == "fst" || f == "snd") && samePath x y
+    samePath _ _ = False
     unpack sp arg family ty =
       let proj k = HsApp sp (HsVar sp [k]) arg
       in case ty of
@@ -1157,7 +1167,10 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
         Just a -> supply sp (actionClass family) a
         Nothing -> Left (show sp ++ ": cannot locate class argument")
       "@ctx:" -> case splitContext family of
-        (a,b) -> fmap (pack sp) (mapM (\c -> contextEvidence sp c ty) [a,b])
+        (a,b) -> do
+          x <- contextEvidence sp a ty
+          y <- contextEvidence sp b ty
+          pure (pairContext sp x y)
       "@act:" -> case argumentAt (actionPath family) ty of
         Nothing -> Left (show sp ++ ": cannot locate monad argument")
         Just m -> actionDictionary sp (actionClass family) m

@@ -93,6 +93,7 @@ data LExpr
   | LApp LExpr LExpr
   | LRecur Int [LExpr] -- saturated tail jump; first argument slot follows captures
   | LDelay String [LExpr] -- simple arguments, evaluated or deferred by the RTS
+  | LProject String String -- pair root and ordered field path
   | LDispatch [(String,String)] LExpr -- (producer thunk, fused entry), ordinary fallback
   | LMakeClosure String [String]
   | LLet [LBind] LExpr
@@ -736,15 +737,27 @@ convertForced available e = do
 convertApp :: [String] -> Expr -> [Expr] -> C LExpr
 convertApp available (App f a) args = convertApp available f (a : args)
 convertApp available f args = do
-  fun <- convertExpr available f
   demand <- getDemand
-  let first = case (demand,f) of { (Just d,Var n) -> d n (length args); _ -> -1 }
-      argument (i,e) | i == first, Just x <- scalarRegion e = pure ([],x)
-      argument (_,e) = convertArgument available e
-  pieces <- mapM argument (zip [0..] args)
-  let binds = concatMap fst pieces
-      call = foldl LApp fun (map snd pieces)
-  pure (if null binds then call else LLet binds call)
+  let projection (App (Var p) x) path | p == "fst" || p == "snd" =
+        projection x ((if p == "fst" then '1' else '2'):path)
+      projection (Var root) path@(_:_) = Just (LProject root path)
+      projection _ _ = Nothing
+      -- Only enter a projection at the head of an application. In a lazy
+      -- argument convertArgument still owns the enclosing thunk.
+  case (demand,args) of
+    (Just _,x:xs) | Just fun <- projection (App f x) [] -> apply fun (-1) xs
+    _ -> do
+      fun <- convertExpr available f
+      let first = case (demand,f) of { (Just d,Var n) -> d n (length args); _ -> -1 }
+      apply fun first args
+  where
+    apply fun first xs = do
+      pieces <- mapM (argument first) (zip [0..] xs)
+      let binds = concatMap fst pieces
+          call = foldl LApp fun (map snd pieces)
+      pure (if null binds then call else LLet binds call)
+    argument first (i,e) | i == first, Just x <- scalarRegion e = pure ([],x)
+    argument _ (_,e) = convertArgument available e
 
 -- Function and constructor arguments are call-by-need.  Variables, literals,
 -- and lambdas are already values; every other argument gets a shared thunk.

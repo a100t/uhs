@@ -115,6 +115,7 @@ reachable env mainName = visit Vacant [mainName]
       LApp f x -> symbols f ++ symbols x
       LRecur argsOffset args -> concatMap symbols args
       LDelay f args -> f:concatMap symbols args
+      LProject root _ -> [root]
       LDispatch cases fallback -> map snd cases ++ symbols fallback
       LMakeClosure n _ -> [n]
       LLet binds body -> [n | LBind _ n _ _ <- binds] ++ symbols body
@@ -502,6 +503,10 @@ emitIn tail env bindings expr = case expr of
   LLit literal -> do
     result <- freshTemp
     pure (emitLiteral result literal, result)
+  LProject root path -> do
+    value <- resolveName env bindings root
+    result <- freshTemp
+    pure ("  " ++ temp result ++ " = uhs_project(rt," ++ value ++ ",\"" ++ path ++ "\");\n",result)
   LDelay f args -> do
     result <- freshTemp
     let operand (LVar n) = resolveName env bindings n
@@ -527,11 +532,12 @@ emitIn tail env bindings expr = case expr of
       ++ concat branches ++ "  }\n" ++ code,result)
   LApp fun arg -> case saturated env bindings expr [] of
     Just (name,args) -> emitKnown tail env bindings name args
-    Nothing | Just (local,args) <- indirect bindings expr [] -> do
+    Nothing | Just (target,args) <- indirect bindings expr [] -> do
+      (before,local) <- emitExpr env bindings target
       code <- arguments env bindings args
       result <- freshTemp
       let call = "uhs_apply_many(rt," ++ temp local ++ "," ++ show (length args) ++ (if tail then ",1)" else ",0)")
-      pure (code ++ "  " ++ temp result ++ " = " ++ call ++ ";\n",result)
+      pure (before ++ code ++ "  " ++ temp result ++ " = " ++ call ++ ";\n",result)
     Nothing -> do
       (funCode, funTemp) <- emitExpr env bindings fun
       (argCode, argTemp) <- emitExpr env bindings arg
@@ -630,10 +636,12 @@ arguments env bindings args = do
                       | (i, (_, t)) <- zip [0..] parts]
   pure (concatMap fst parts ++ stores)
 
-indirect :: [(String,Int)] -> LExpr -> [LExpr] -> Maybe (Int,[LExpr])
+indirect :: [(String,Int)] -> LExpr -> [LExpr] -> Maybe (LExpr,[LExpr])
 indirect bs (LApp f x) args = indirect bs f (x:args)
-indirect bs (LVar n) args@(_:_:_) | length args <= 128 = case lookup n bs of
-  Just slot -> Just (slot,args)
+indirect bs target args@(_:_:_) | length args <= 128 = case target of
+  LVar n | Just _ <- lookup n bs -> Just (target,args)
+  LProject _ _ -> Just (target,args)
+  LMakeClosure _ _ -> Just (target,args)
   _ -> Nothing
 indirect _ _ _ = Nothing
 

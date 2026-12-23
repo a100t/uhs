@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 7,019,625-byte
+The previous-seed bootstrap and `./build verify` reproduced the 7,027,964-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
 programs and 79 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 144 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 145 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,45 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Constructor elimination, local workers and deep evaluation
+### Forwarded dictionaries and pair projections
+
+`Specialize` forwards a compiler-built context when both components come
+from the same dictionary path. Repacking them at each recursive call grew
+a chain of lazy projections. `LProject` follows nested `fst`/`snd` paths
+from a variable and leaves the final field lazy. Calls through the field
+can pass several arguments at once. `ContextProducts` checks reordered
+constraints, partial and excess arguments, and lazy pairs.
+
+`python test/stress.py ./uhs.exe --ghc PATH_TO_GHC --samples 3 --runtime uhs-rt.o --allocations`
+matched GHC output on eight local stress inputs and six workloads. Medians
+below include process startup. The one-time runtime build is excluded.
+Allocated bytes are cumulative UHS heap traffic from a separate run.
+
+| Input | UHS s | GHC -O2 s | UHS allocated bytes |
+| --- | ---: | ---: | ---: |
+| Stress 1 | 0.063 | 0.258 | 11,032 |
+| Stress 2 | 0.587 | 3.934 | 26,528 |
+| Stress 3 | 0.149 | 1.442 | 8,456 |
+| Stress 4 | 0.863 | 1.198 | 32,009,176 |
+| Stress 5 | 0.464 | 1.241 | 10,010,160 |
+| Stress 6 | 41.707 | 8.654 | 3,800,005,264 |
+| Stress 7 | 15.039 | 4.180 | 18,744,920 |
+| Stress 8 | 52.202 | 1.093 | 7,315,871,832 |
+| Branching | 0.016 | 0.052 | 320 |
+| EditDistance | 0.459 | 0.044 | 123,211,368 |
+| Exact | 0.126 | 0.331 | 8,004,920 |
+| MergeSort | 0.179 | 0.047 | 25,582,128 |
+| Shared | 0.011 | 0.091 | 936 |
+| Streams | 0.017 | 0.073 | 816 |
+
+Input 8 exceeded 900 s at `1082f1f`. Forwarding alone finished in 148 s
+(one development run, 1,169,828,003 cells). Direct projection and vector
+application reduced this to 299,827,996 cells. The remaining gap to GHC
+is substantial. `test/profile.py` measured 10,727 Haskell lines in `src`,
+a 4,648,448-byte compiler and 55.75 s / 644.2 MiB peak working set to emit
+its own C module (7,070,366 bytes).
+
+### Constructor elimination, local workers and deep evaluation (`1082f1f`)
 
 `EGraph.unpack` removes a matched constructor when the first row demands
 the scrutinee and every possible result selects a simple row. The producer

@@ -194,6 +194,20 @@ W    uhs_perform_io(UhsRT *rt, W action);
 W    uhs_builtin(const char *name); /* static builtin closure/value, 0 if unknown */
 W    uhs_invoke(UhsRT *rt, int label, W node, int argc, W *argv);
 
+/* Enter only the intermediate pairs. Each eval roots its input and the
+   selected field is read after any collection. The last field stays lazy. */
+static inline W uhs_project(UhsRT *rt, W v, const char *path) {
+  for (; *path; ++path) {
+    v = uhs_eval(rt,v);
+    if (!v || UHS_ISIMM(v)) uhs_die("fst/snd: expected pair");
+    UhsInfo *info = uhs_info_at((W *)v);
+    if (info->tag > UHS_MAX_CON_TAG || info->tag == TAG_DOUBLE || info->size < 2)
+      uhs_die("fst/snd: expected pair");
+    v = ((W *)v)[*path == '1' ? 1 : 2];
+  }
+  return v;
+}
+
 /* Unboxed workers compute in uint64_t. Use the same conversion as the
    interpreter primitives, including when the runtime is linked separately. */
 static inline int64_t uhs_bits_to_i64(uint64_t u) {

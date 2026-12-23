@@ -3486,12 +3486,7 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
     case L_ORLIST: result = uhs_b_andor(rt, a, 0); break;
     case L_FST:
     case L_SND:
-      a = uhs_eval(rt, a);
-      if (a == 0 || UHS_ISIMM(a)) uhs_die("fst/snd: expected pair");
-      if ((uhs_info_at((W *)a))->tag > UHS_MAX_CON_TAG ||
-          (uhs_info_at((W *)a))->tag == TAG_DOUBLE || (uhs_info_at((W *)a))->size < 2)
-        uhs_die("fst/snd: expected pair");
-      result = ((W *)a)[label == L_FST ? 1 : 2];
+      result = uhs_project(rt,a,label == L_FST ? "1" : "2");
       break;
     case L_SHOW: result = uhs_b_show(rt, a); break;
     case L_ERROR: {
