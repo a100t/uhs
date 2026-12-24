@@ -579,7 +579,7 @@ enum {
   L_ENUMFROM, L_ENUMFROMTO, L_ENUMFROMTHEN, L_ENUMFROMTHENTO,
   L_RANGE_LENGTH, L_SUM_RANGE, L_SUM_MAP_RANGE,
   L_COUNT_IF, L_FLAT_COUNT, L_FLAT_LENGTH, L_LAST_TAKE,
-  L_FOLD_FILTER, L_FOLD_MAP,
+  L_FOLD_FILTER, L_FOLD_MAP, L_SHOWN_LENGTH,
 
   L_H_APPEND = 200, L_H_APPLY, L_H_MAP, L_H_FILTER, L_H_CONCAT,
   L_H_CONCATMAP, L_H_FOLDR, L_H_ENUMFROM, L_H_ENUMFROMTO,
@@ -671,6 +671,7 @@ UHS_STATIC_FUN(orlist, L_ORLIST, 1, "or");
 UHS_STATIC_FUN(fst, L_FST, 1, "fst");
 UHS_STATIC_FUN(snd, L_SND, 1, "snd");
 UHS_STATIC_FUN(show, L_SHOW, 1, "show");
+UHS_STATIC_FUN(shownLength, L_SHOWN_LENGTH, 1, "shownLength");
 UHS_STATIC_FUN(error, L_ERROR, 1, "error");
 UHS_STATIC_FUN(ord, L_ORD, 1, "ord");
 UHS_STATIC_FUN(chr, L_CHR, 1, "chr");
@@ -2119,6 +2120,15 @@ static W uhs_fold_input(UhsRT *rt, W *argv, int filter) {
   return !first && step ? uhs_mk_int(rt,uhs_bits_to_i64(acc)) : s[1];
 }
 
+/* Write backwards from a one-past pointer. Even INT64_MIN fits in 20
+   bytes including the sign; take its magnitude in unsigned arithmetic. */
+static char *uhs_decimal(char *end, int64_t n) {
+  uint64_t m = n < 0 ? 0-(uint64_t)n : (uint64_t)n;
+  do { *--end = (char)('0'+m%10); m /= 10; } while (m);
+  if (n < 0) *--end = '-';
+  return end;
+}
+
 /* Stream a flat map and/or filter into a counter. Only the predicate may
    force elements. Keep cursors in the frame across user calls and GC. */
 static W uhs_count(UhsRT *rt, W pred, W mapper, W xs) {
@@ -2132,17 +2142,11 @@ static W uhs_count(UhsRT *rt, W pred, W mapper, W xs) {
     W x = ((W *)s[2])[1];
     s[2] = ((W *)s[2])[2];
     if (s[1] == (W)uhs_fun_show && uhs_is_int_value(x)) {
-      /* Consume the decimal characters directly. No temporary String,
-         formatting buffer allocation, or signed negation of INT64_MIN. */
-      int64_t n = uhs_int_value(x);
-      uint64_t m = n < 0 ? 0-(uint64_t)n : (uint64_t)n;
-      unsigned char digits[21];
-      size_t len = 0;
-      do { digits[len++] = (unsigned char)('0'+m%10); m /= 10; } while (m);
-      if (n < 0) digits[len++] = '-';
-      if (!s[0]) count += len;
-      else while (len) {
-        W ch = UHS_MKCHAR(digits[--len]);
+      char digits[20], *end = digits + sizeof digits;
+      char *p = uhs_decimal(end,uhs_int_value(x));
+      if (!s[0]) count += (size_t)(end-p);
+      else while (p != end) {
+        W ch = UHS_MKCHAR(*p++);
         count += uhs_expect_bool(rt,uhs_apply(rt,s[0],ch));
       }
     } else if (!s[1]) {
@@ -2328,7 +2332,6 @@ static void uhs_buf_escaped_char(UhsBuf *buf, uint32_t c, int string_context) {
     "DLE","DC1","DC2","DC3","DC4","NAK","SYN","ETB","CAN","EM","SUB","ESC","FS","GS","RS","US"
   };
   const char *escape = 0;
-  char number[64];
   if (c < 32 || c == 127) {
     uhs_buf_char(buf,'\\');
     uhs_buf_str(buf,c == 127 ? "DEL" : controls[c]);
@@ -2343,14 +2346,19 @@ static void uhs_buf_escaped_char(UhsBuf *buf, uint32_t c, int string_context) {
   if (escape) uhs_buf_str(buf, escape);
   else if (c >= 32 && c < 127) uhs_buf_char(buf, (char)c);
   else {
-    (void)snprintf(number, sizeof(number), "\\%lu", (unsigned long)c);
-    uhs_buf_str(buf, number);
+    char digits[20], *end = digits + sizeof digits;
+    char *p = uhs_decimal(end,c);
+    uhs_buf_char(buf,'\\');
+    uhs_buf_data(buf,p,(size_t)(end-p));
   }
 }
 
-static W uhs_b_string_bytes(UhsRT *rt, W value, UhsBuf *buf, int escaped) {
+enum { UHS_ESCAPED = 1, UHS_PACK_TEXT };
+static size_t uhs_b_string_bytes(UhsRT *rt, W value, UhsBuf *buf, int mode) {
   UhsRoot root;
   uint32_t previous = 0;
+  int escaped = mode == UHS_ESCAPED;
+  size_t count = 0;
   uhs_push_root(rt, &root, &value);
   if (escaped) uhs_buf_char(buf, '"');
   for (;;) {
@@ -2362,6 +2370,10 @@ static W uhs_b_string_bytes(UhsRT *rt, W value, UhsBuf *buf, int escaped) {
     if (info->tag != 2) uhs_die("expected String");
     {
       uint32_t c = uhs_expect_char(rt, ((W *)value)[1]);
+      ++count;
+      /* Char ranges can cross the surrogate interval. Text.pack replaces
+         those values, so its cached count always describes valid UTF-8. */
+      if (mode == UHS_PACK_TEXT && c >= 0xd800 && c <= 0xdfff) c = 0xfffd;
       if (escaped) {
         if ((previous > 127 && c >= '0' && c <= '9') || (previous == 14 && c == 'H'))
           uhs_buf_str(buf,"\\&");
@@ -2373,7 +2385,7 @@ static W uhs_b_string_bytes(UhsRT *rt, W value, UhsBuf *buf, int escaped) {
   }
   if (escaped) uhs_buf_char(buf, '"');
   uhs_pop_root(rt, &root);
-  return value;
+  return count;
 }
 
 /* Decode a length-delimited sequence. Read backwards to build the list in
@@ -2502,9 +2514,9 @@ static void uhs_render(UhsRT *rt, W value, UhsBuf *out, const char *shape) {
     }
     uhs_z_free(z);
   } else if (uhs_is_int_value(value)) {
-    char text[64];
-    (void)snprintf(text, sizeof(text), "%lld", (long long)uhs_int_value(value));
-    uhs_buf_str(&buf, text);
+    char digits[20], *end = digits + sizeof digits;
+    char *p = uhs_decimal(end,uhs_int_value(value));
+    uhs_buf_data(&buf,p,(size_t)(end-p));
   } else if (UHS_ISIMM(value)) {
     uhs_buf_char(&buf, '\'');
     uhs_buf_escaped_char(&buf, UHS_CHARVAL(value), 0);
@@ -2521,7 +2533,7 @@ static void uhs_render(UhsRT *rt, W value, UhsBuf *out, const char *shape) {
     if (user) uhs_buf_char(&buf,')');
   } else if (uhs_is_text(value)) {
     value = uhs_text_list(rt,value);
-    (void)uhs_b_string_bytes(rt,value,&buf,1);
+    uhs_b_string_bytes(rt,value,&buf,UHS_ESCAPED);
   } else if (value != 0 && (uhs_info_at((W *)value))->tag == 4) {
     uhs_buf_str(&buf, "False");
   } else if (value != 0 && (uhs_info_at((W *)value))->tag == 5) {
@@ -2533,7 +2545,7 @@ static void uhs_render(UhsRT *rt, W value, UhsBuf *out, const char *shape) {
     int empty = uhs_info_at((W *)value)->tag == 3;
     if ((shape && *shape == 's') || (!empty && (!shape || *shape != 'l') &&
         uhs_is_char_value(uhs_eval(rt, ((W *)value)[1])))) {
-      (void)uhs_b_string_bytes(rt, value, &buf, 1);
+      uhs_b_string_bytes(rt,value,&buf,UHS_ESCAPED);
     } else {
       uhs_buf_char(&buf, '[');
       while (!empty) {
@@ -2563,15 +2575,27 @@ static void uhs_render(UhsRT *rt, W value, UhsBuf *out, const char *shape) {
   *out = buf;
 }
 
-static W uhs_show_as(UhsRT *rt, W value, const char *shape) {
+static W uhs_show_as(UhsRT *rt, W value, const char *shape, int length_only) {
+  value = uhs_eval(rt,value);
+  char digits[20], *end = digits + sizeof digits;
   UhsBuf buf = {0,0,0};
-  uhs_render(rt,value,&buf,shape);
-  W result = uhs_mk_string(rt,buf.data ? buf.data : "");
-  free(buf.data);
+  const char *text;
+  size_t len;
+  if (uhs_is_int_value(value)) {
+    text = uhs_decimal(end,uhs_int_value(value));
+    len = (size_t)(end-text);
+  } else {
+    uhs_render(rt,value,&buf,shape);
+    text = buf.data ? buf.data : "";
+    len = strlen(text);
+  }
+  W result = length_only ? uhs_mk_int(rt,uhs_bits_to_i64(len))
+                         : uhs_prepend_units(rt,text,len,UHS_OCTETS,UHS_NIL);
+  if (buf.data) free(buf.data);
   return result;
 }
 
-static W uhs_b_show(UhsRT *rt, W value) { return uhs_show_as(rt,value,NULL); }
+static W uhs_b_show(UhsRT *rt, W value) { return uhs_show_as(rt,value,NULL,0); }
 
 static void uhs_output_string(UhsRT *rt, W value) {
   UhsRoot root;
@@ -3126,8 +3150,7 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
       UhsBuf buf = {0,0,0};
       size_t count = 0;
       if (label == L_TPACK) {
-        uhs_b_string_bytes(rt,a,&buf,0);
-        for (size_t i = 0; i < buf.size; ++i) count += (buf.data[i] & 0xc0) != 0x80;
+        count = uhs_b_string_bytes(rt,a,&buf,UHS_PACK_TEXT);
       } else {
         for (;;) {
           a = uhs_eval(rt,a);
@@ -3216,7 +3239,7 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
     case L_SHOW_AS: {
       UhsBuf shape = {0,0,0};
       uhs_b_string_bytes(rt,a,&shape,0);
-      result = uhs_show_as(rt,b,shape.data);
+      result = uhs_show_as(rt,b,shape.data,0);
       free(shape.data);
       break;
     }
@@ -3507,6 +3530,7 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
       result = uhs_project(rt,a,label == L_FST ? "1" : "2");
       break;
     case L_SHOW: result = uhs_b_show(rt, a); break;
+    case L_SHOWN_LENGTH: result = uhs_show_as(rt,a,NULL,1); break;
     case L_ERROR: {
       UhsBuf buf = { 0, 0, 0 };
       (void)uhs_b_string_bytes(rt, a, &buf, 0);

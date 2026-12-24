@@ -119,7 +119,7 @@ leaf e g@(Graph i table) = case e of
 
 type Template = ([String],Expr,Int)
 
-data Fact = TreeCall String Expr Expr | RangeView (Expr,Expr,String)
+data Fact = TreeCall String Expr Expr | RangeView (Expr,Expr,String) | Measured String
 
 -- Restrict substitution to small binder-free bodies. Parameter references
 -- are unique after renaming; no capture or fresh-name supply is needed.
@@ -207,6 +207,11 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       _ -> []
     specialize _ _ = []
     templates = indexNames (concatMap template binds)
+    -- Only primitive producers and exact aliases have a known size operation.
+    -- In particular a user-defined Show method need not inspect its argument.
+    measures = indexNames (native ++ [(n,k) | Bind n (Var f) <- binds,Just k <- [lookup f native]])
+      where native = [("show","\0shownLength"),("\0io:textUnpack","\0io:textLength"),
+                      ("\0io:bytesUnpack","\0io:bytesLength")]
     folds = indexNames [(n,order) | Bind n fun <- binds,Just order <- [strictFold n fun]]
     stream = producerFold types binds expand
     -- Unlike general inlining, stream substitution only receives fresh
@@ -265,8 +270,18 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
             bounds = concat [[Bind (lower n) a,Bind (upper n) b] | (n,a,b,_) <- ranges]
             share n (App m _) | n `elem` map fst spans = App m (call "enumFromTo" (Var (lower n)) (Var (upper n)))
             share _ rhs = rhs
-            scope = spans ++ facts ++ env
-        in liveLet [Bind n (opt scope (share n rhs)) | Bind n rhs <- bounds ++ bs] (opt scope body)
+            -- Share the size thunk across length consumers. If the list also
+            -- escapes, measure that same list rather than copying its producer.
+            widths = take 8 [(n,Measured ("\0width:" ++ n)) | Bind n (App (Var f) _) <- bs,
+                             Just _ <- [findName f measures]]
+            scope = widths ++ spans ++ facts ++ env
+            defs = [Bind n (opt scope (share n rhs)) | Bind n rhs <- bounds ++ bs]
+            result = opt scope body
+            used = freeVarsExpr result ++ concatMap (\(Bind _ e) -> freeVarsExpr e) defs
+            size n (App (Var f) x) | Just k <- findName f measures,not (n `elem` used) = App (Var k) x
+            size n _ = App (Var "length") (Var n)
+            sizes = [Bind w (size n rhs) | Bind n rhs <- defs,Just (Measured w) <- [lookup n widths]]
+        in liveLet (if null widths then defs else defs ++ sizes) result
       Match [p] cs@(Clause [PCon _ _] _:_) ->
         let input = opt env p
             rows = map (clause env) cs
@@ -331,6 +346,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
         in [loop | Just loop <- [stream step seed source]] ++ boxed
     fuse env (App (Var f) xs) seed =
       [rangeUse view skip step [seed] | Just step <- [findName f reducers],(view,skip) <- range env xs]
+    fuse env (Var "length") (Var n) = [Var w | Just (Measured w) <- [lookup n env]]
     fuse env (Var fold) arg | fold == "head" || lookup fold prelude == Just "last" =
       [rangeUse view skip (if fold == "head" then "head" else "last") [] | (view,skip) <- range env arg]
     fuse env (Var fold) arg = case arg of
@@ -346,6 +362,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       [(view,max 0 k) | Just (RangeView view) <- [lookup n env]]
     range _ e = [(view,0) | Just view <- [rangeMap e]]
     consumer (Var "length") (App (Var "reverse") xs) = [App (Var "length") xs]
+    consumer (Var "length") (App (Var f) x) = [App (Var k) x | Just k <- [findName f measures]]
     consumer (Var "length") (App (App (Var "map") _) xs) = [App (Var "length") xs]
     consumer (Var "length") (App (App (Var "filter") p) xs) = [call "\0countIf" p xs]
     consumer (Var "length") (App (App (Var "concatMap") f) xs) = [call "\0flatLength" f xs]

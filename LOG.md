@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,159,072-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,180,497-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 163 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 164 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,33 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Lower peak memory during C emission
+### Measuring rendered and packed values without building a list
+
+`EGraph` can replace `length` applied to primitive `show`, `Text.unpack`
+or `ByteString.unpack` with the corresponding size operation. It follows
+exact aliases and offers a shared lazy size for up to eight producers in
+a local group. If another use needs the list, the size thunk uses that
+same list. User `Show` methods retain their own behavior. Rebuild the split
+runtime for the new `shownLength` entry.
+
+The runtime now shares one decimal conversion across scalar and nested
+rendering, numeric character escapes and fused character counts. Tagged
+and boxed Ints fit in a 20-byte stack buffer, including the sign of minBound.
+`RenderedLengths` also exposed an invalid UTF-8 failure in both modes:
+Char enumeration can cross the surrogate range. `Text.pack` now substitutes
+U+FFFD there and counts scalars while encoding, so the cached length agrees
+with unpacking. The regression includes custom Show, exceptions, escaping
+lists and slices. The GHC-built compiler reproduced the C seed; the Koka
+3.2.2 build, native, Node and diagnostic checks passed again.
+
+`PageLines` at `z` fell from 898,032 cells / 20,844,112 bytes to 244,012 /
+5,368,272. With both module and runtime built at `-Os`, seven-run medians
+including startup were 98.34 ms at `e6b619b`, 72.69 ms with just the decimal
+conversion and 55.90 ms with size fusion, versus GHC -O2 at 44.68 ms. All
+three inputs agreed. The compiler grew to 4,775,936 bytes and 11,572 Haskell
+lines. Self-emission took 57.72 s / 242.2 MiB peak in one run.
+
+### Lower peak memory during C emission (`e6b619b`)
 
 `Emit.emitModule` checks all entries before opening the output, then
 `Main.writeProgram` writes the runtime and individual entries to one handle.
