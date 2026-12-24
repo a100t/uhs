@@ -1018,6 +1018,11 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
         pure [(useKey sp "\0io:toList",fn)]
       _ -> Left (show sp ++ ": invalid toList use")
     select (sp,"magnitude",ty) | applySubst sub ty /= TCon "Integer" = Right []
+    select (sp,"\0integerRange",ty) | applySubst sub ty == TCon "Integer" =
+      case lookup "\0integerRange" own of
+        Just fn -> Right [(useKey sp "\0integerRange",HsVar sp [fn])]
+        Nothing -> Left (show sp ++ ": missing Integer enumeration helper")
+    select (_,"\0integerRange",_) = Right []
     select (sp,n,_) | n == "\0io:bigLiteral" || n == "magnitude" = case lookup "\0bigLiteral" own of
       Just fn -> Right [(useKey sp n,HsVar sp [fn])]
       Nothing -> Left (show sp ++ ": missing Integer literal reader")

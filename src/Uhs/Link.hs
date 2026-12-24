@@ -375,7 +375,7 @@ linkUnit (Linked freshId0 (S next sub kinds aliases _ prior) env interfaces grou
       values = [Export 'v' n v (memberOf local n) (selector n) | (n,v) <- own, take 1 n /= "\0"]
       methods = [Export 'd' n v "" [] | (n,v) <- own, take 6 n == "\0dict:"] ++
                 [Export 'd' ("\0base:" ++ n) v "" [] | m == "Uhs.Base",(n,v) <- own,n `elem` ["sum","product"]] ++
-                [Export 'd' "\0bigLiteral" v "" [] | m == "Uhs.Read",("bigLiteral",v) <- own] ++
+                [Export 'd' ('\0':n) v "" [] | m == "Uhs.Read",(n,v) <- own,n `elem` ["bigLiteral","integerRange"]] ++
                 [Export 'd' (dictionaryKey method (inModule m typ)) v "" [] |
                    (modname,typ) <- [("Control.Monad.Reader","ReaderT"),("Control.Monad.State","State"),
                                      ("Control.Monad.State.Strict","State"),("Control.Monad.Writer","WriterT")],
@@ -420,6 +420,11 @@ standardSource "Uhs.Read" = Just (unlines
   , "digits :: Int -> String -> [(Integer,String)]"
   , "digits base str = case span (\\c -> value c < base) str of { ([],_) -> []; (ds,t) -> [(foldl' (grow (toInteger base)) 0 ds,t)] }"
   , "bigLiteral :: String -> Integer", "bigLiteral s = fst (head (unsigned s))"
+  , "integerRange :: Integer -> Maybe Integer -> Maybe Integer -> [Integer]"
+  , "integerRange x second end = go x where"
+  , "  delta = case second of { Nothing -> 1; Just y -> y-x }"
+  , "  go n = if past n then [] else n : go (n+delta)"
+  , "  past n = case end of { Nothing -> False; Just z -> if delta < 0 then n < z else n > z }"
   , "unsigned ('0':p:xs) | p == 'x' || p == 'X' = digits 16 xs"
   , "                    | p == 'o' || p == 'O' = digits 8 xs"
   , "unsigned xs = digits 10 xs"

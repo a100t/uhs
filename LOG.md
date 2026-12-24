@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,066,889-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,099,789-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 159 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 161 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,35 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Strict consumers of mapped and filtered lists
+### Unboxed fold accumulators and Integer ranges
+
+Fused map/filter folds can select a closed binary Int worker once, on the
+first accepted item. `Worker.foldOrder` requires a call-free, total step
+that needs both operands and has a known evaluation order. The runtime
+keeps the accumulator unboxed until the end. Empty and fully rejected
+inputs do not enter the callback. Rebuild `uhs-rt.o` for the registration API.
+
+`FoldWorkers` also exposed a type error in both modes for `[1..30::Integer]`.
+Range inference now retains the element type through specialization. The
+private `integerRange` helper uses Integer arithmetic for bounded and open
+ranges, including negative and zero steps. `IntegerRanges` checks values
+across the signed 64-bit boundaries alongside ordinary Int and Char ranges.
+
+In `test/throughput.py` seed 50367, seven samples with the same GCC -O2
+runtime, all 21 programs matched GHC. The list cases used 292,832–292,833
+cells vs 378,277–396,733 at `db8a732`; medians fell from 69/83/74 ms to
+53/58/68 ms. GHC still won these three at 47/52/60 ms. The other 18 UHS
+programs had lower medians than GHC, including process startup.
+
+All 20 split-runtime workloads matched GHC -O2. UHS ran faster on 16 of
+the five-run medians, including all eight local stress programs. GHC won
+on edit distance, merge sort, segments and selection. `Selection` at `z`
+used 150,118 cells / 3,602,784 bytes vs 303,500 / 6,457,056 before; peak
+live bytes at GC rose from 1,058,984 to 1,165,216. The reusable runtime's
+build is excluded. Compiler size: 4,716,032 bytes. Self-emission: 61.43 s
+and 571.0 MiB peak working set. `src` contains 11,446 Haskell lines.
+
+### Strict consumers of mapped and filtered lists (`db8a732`)
 
 `Fusion.strictFold` proves the step, seed and spine roles from equations or
 a case expression, allowing different argument orders. `EGraph` can choose

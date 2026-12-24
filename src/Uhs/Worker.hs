@@ -1,5 +1,5 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, workerPlan, predicatePlan, callbackPlan, arithmeticLambda, workerRefs, scalarLeaf, entryOrder, selectExact, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, workerPlan, predicatePlan, callbackPlan, arithmeticLambda, workerRefs, scalarLeaf, entryOrder, foldOrder, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
 import Uhs.Index
@@ -48,6 +48,17 @@ entryOrder arity body = case [i | i <- [1..arity],not (i `elem` prefix)] of
     visit _ _ = []
     unique [] = []
     unique (x:xs) = x : unique (filter (/=x) xs)
+
+-- A strict fold demands the step result, not necessarily the seed or
+-- element. Unbox both only for a total, call-free step that demands both
+-- on every path, and preserve which one is entered first.
+foldOrder :: IntBody -> Maybe Bool
+foldOrder w | null (workerRefs w) && defined [] w && demanded w 1 && demanded w 2 =
+  case entryOrder 2 w of
+    Just [1,2] -> Just False
+    Just [2,1] -> Just True
+    _ -> Nothing
+foldOrder _ = Nothing
 
 -- If an argument is only conditionally demanded, specialize the loop only
 -- for inputs that are already values. Every transition must then be total:

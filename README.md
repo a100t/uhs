@@ -49,8 +49,8 @@ also check the identity of a runtime-selected callback and use its scalar
 entry. `Kernel.hs` handles explicit strict loops, and `Fusion.hs` checks
 when a producer and consumer can share a loop. For example, a strict fold
 over `filter` can skip rejected elements without building a second list.
-The graph selects among these alternatives before closure conversion and
-C emission.
+When the step needs both `Int` arguments in a known order, the runtime can
+keep the accumulator unboxed from the first accepted element onward.
 
 Three rules explain much of the code:
 

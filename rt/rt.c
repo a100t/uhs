@@ -114,6 +114,13 @@ struct UhsStatics {
   struct UhsStatics *next;
 };
 static struct UhsStatics *uhs_statics_list;
+/* Like generated CAFs, these entry addresses belong to the linked module.
+   No moving values or per-invocation state live in this table. */
+static const UhsFoldStep *uhs_fold_steps;
+
+void uhs_register_fold_steps(const UhsFoldStep *steps) {
+  uhs_fold_steps = steps;
+}
 
 typedef struct UhsCallback {
   struct UhsCallback *next;
@@ -2062,6 +2069,9 @@ static W uhs_b_andor(UhsRT *rt, W xs, int is_and) {
 static W uhs_fold_input(UhsRT *rt, W *argv, int filter) {
   W s[] = {argv[0],argv[1],argv[2],argv[3],0};
   UhsFrame frame = {rt->frames,s,5};
+  const UhsFoldStep *step = uhs_fold_steps;
+  uint64_t acc = 0;
+  int first = 1;
   rt->frames = &frame;
   if (argv == rt->ar) rt->ar[3] = 0;
   for (;;) {
@@ -2072,12 +2082,29 @@ static W uhs_fold_input(UhsRT *rt, W *argv, int filter) {
     s[3] = ((W *)s[3])[2];
     if (filter) {
       if (!uhs_expect_bool(rt,uhs_apply(rt,s[2],s[4]))) continue;
-    } else s[4] = uhs_defer(rt,s[2],s[4],0);
-    rt->ar[0] = s[1]; rt->ar[1] = s[4];
-    s[1] = uhs_eval(rt,uhs_apply_many(rt,s[0],2,0));
+    }
+    if (first && step) {
+      /* Enter the function only when an update is actually required.
+         The table contains static nodes, never moving heap pointers. */
+      s[0] = uhs_eval(rt,s[0]);
+      while (step->closure && (W)step->closure != s[0]) ++step;
+      if (!step->closure) step = NULL;
+    }
+    if (step) {
+      if (first && !step->item_first) acc = uhs_force_bits(rt,s[1]);
+      if (!filter) s[4] = uhs_apply(rt,s[2],s[4]);
+      uint64_t item = uhs_force_bits(rt,s[4]);
+      if (first && step->item_first) acc = uhs_force_bits(rt,s[1]);
+      acc = step->apply(rt,acc,item);
+    } else {
+      if (!filter) s[4] = uhs_defer(rt,s[2],s[4],0);
+      rt->ar[0] = s[1]; rt->ar[1] = s[4];
+      s[1] = uhs_eval(rt,uhs_apply_many(rt,s[0],2,0));
+    }
+    first = 0;
   }
   rt->frames = frame.next;
-  return s[1];
+  return !first && step ? uhs_mk_int(rt,uhs_bits_to_i64(acc)) : s[1];
 }
 
 /* Stream a flat map and/or filter into a counter. Only the predicate may
@@ -4116,6 +4143,7 @@ void uhs_init(UhsRT *rt) {
   rt->pending_cap = 0;
   rt->force_last = NULL;
   rt->force_last_count = 0;
+  uhs_fold_steps = NULL;
   rt->frames = &rt->pending;
   rt->tail_call = 0;
   rt->tail_fn = 0;

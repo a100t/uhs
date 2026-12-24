@@ -460,8 +460,16 @@ fixExpr tbl@(FixTable _ _ _ resolve lower) e = case e of
     a' <- optFix a
     b' <- optFix b
     c' <- optFix c
-    pure (HsEnum s a' b' c')
-    where optFix = maybe (Right Nothing) (\x -> fmap Just (fixExpr tbl x))
+    -- Keep arbitrary-precision ranges separate from the bounded Int/Char
+    -- primitives, including when both endpoints currently fit in one word.
+    case (resolve s "\0integerRange",a') of
+      (HsVar _ ["\0integerRange"],_) -> pure (HsEnum s a' b' c')
+      (fn,Just x) -> pure (foldl (HsApp s) fn [x,optional b',optional c'])
+      _ -> Left (show s ++ ": enumeration has no starting value")
+    where
+      optFix = maybe (Right Nothing) (\x -> fmap Just (fixExpr tbl x))
+      optional Nothing = HsCon s ["#Uhs.Base.Nothing"]
+      optional (Just x) = HsApp s (HsCon s ["#Uhs.Base.Just"]) x
   HsListComp s e0 qs -> do
     e0' <- fixExpr tbl e0
     qs' <- mapM (fixStmt tbl) qs

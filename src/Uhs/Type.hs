@@ -451,7 +451,7 @@ remember sp name ty = updateEvidence (\ev ->
       TFun _ result | name == "toEnum" -> NeedType result:held
       TFun arg _ | name == "fromEnum" -> NeedType arg:held
       TFun arg _ | name == "\0io:%" -> NeedType arg:held
-      _ | name == "minBound" || name == "maxBound" -> NeedType ty:held
+      _ | name `elem` ["minBound","maxBound","\0integerRange"] -> NeedType ty:held
       -- A product of Num dictionaries is just as polymorphic as one.
       -- Holding the whole recursive type would unify the helper's given
       -- dictionary with concrete uses outside its lexical scope.
@@ -477,7 +477,7 @@ monoidMethods :: [String]
 monoidMethods = ["mempty","mappend","mconcat","<>"]
 
 needsEvidence :: String -> Bool
-needsEvidence n = isClassMethod n || isGiven n || isQualifiedFunction n || n `elem` monoidMethods || isReflection n || isEffect n || n `elem` ["\0io:toList","\0io:%","showList","foldr","minBound","maxBound"] ||
+needsEvidence n = isClassMethod n || isGiven n || isQualifiedFunction n || n `elem` monoidMethods || isReflection n || isEffect n || n `elem` ["\0io:toList","\0io:%","showList","foldr","minBound","maxBound","\0integerRange"] ||
   isStackPrimitive n || isActionMethod n || n `elem` ["\0io:bigLiteral","show","shows","showsPrec","print","==","/=","<",">","<=",">=","compare","min","max","toInteger","fromInteger","fromRational","negate","abs","null","length","fromEnum","toEnum","encodeFloat"]
 
 -- Higher-kinded methods all return m a. Keep m monomorphic until the
@@ -1865,8 +1865,18 @@ inferExpr env e = case e of
     item <- freshVar
     mapM_ (inferListItem env item) (maybeList a ++ maybeList b ++ maybeList c)
     t <- currentType item
+    overloaded <- inspect (overloadNumbers . evidenceOf)
     case t of
       TCon "Char" -> pure tString
+      TCon "Integer" -> remember sp "\0integerRange" t >> pure (TList t)
+      -- A surrounding signature can still choose Integer. Keep this
+      -- variable connected to the range until specialization in this unit.
+      TVar _ | overloaded -> do
+        i <- freshId
+        let value = TVar (integralBase+i)
+        unifyAt sp item value
+        remember sp "\0integerRange" value
+        fmap TList (currentType value)
       _ -> do
         unifyAt sp item tInt
         pure (TList tInt)

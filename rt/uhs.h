@@ -113,6 +113,12 @@ typedef struct UhsFrame {
   size_t count;
 } UhsFrame;
 
+typedef struct UhsFoldStep {
+  const W *closure;
+  uint64_t (*apply)(struct UhsRT *, uint64_t, uint64_t);
+  int item_first;
+} UhsFoldStep;
+
 typedef struct UhsRT {
   W *hp;            /* allocation pointer (bump, in from-space) */
   W *hpLim;         /* end of from-space */
@@ -406,6 +412,7 @@ static inline W uhs_closure(UhsRT *rt, UhsInfo *info) {
 void uhs_stack_check(UhsRT *rt, size_t need);
 void uhs_init(UhsRT *rt);
 void uhs_register_static(W *cell);
+void uhs_register_fold_steps(const UhsFoldStep *steps);
 int  uhs_main(int argc, char **argv, UhsRT *rt);
 
 /* IO prims (used by generated base library) */
