@@ -141,6 +141,40 @@ static void check_string(UhsRT *rt, W value, const char *expected) {
   check(equal, expected);
 }
 
+/* Keep only a suffix alive while walking across allocation boundaries.
+   A byte of 0xff must not be sign-extended, and counted strings may contain
+   NUL as well as non-BMP characters. */
+static void check_strings(UhsRT *rt) {
+  static const size_t lengths[] = {1,255,256,257,511,512,513,1023,1024,1025};
+  uint32_t chars[1025];
+  char octets[1026];
+  for (size_t i = 0; i < 1025; ++i) {
+    chars[i] = i % 3 == 0 ? 0 : 0x10000u + (uint32_t)i;
+    octets[i] = (char)(1 + i % 255);
+  }
+  octets[1025] = 0;
+  W xs = uhs_mk_nil(rt);
+  UhsRoot root = {&xs,rt->roots};
+  rt->roots = &root;
+  check(uhs_mk_chars(rt,NULL,0) == xs && uhs_mk_string(rt,"") == xs,"empty string");
+  for (size_t k = 0; k < sizeof lengths / sizeof lengths[0]; ++k) {
+    size_t count = lengths[k];
+    const char *s = octets + (1025 - count);
+    for (int wide = 0; wide <= 1; ++wide) {
+      xs = wide ? uhs_mk_chars(rt,chars,count) : uhs_mk_string(rt,s);
+      for (size_t i = 0; i < count; ++i) {
+        if (i % 127 == 1) uhs_gc(rt);
+        uint32_t expected = wide ? chars[i] : (unsigned char)s[i];
+        check(xs && UHS_ISPTR(xs) && uhs_info_at((W *)xs)->tag == 2,"string spine");
+        check(((W *)xs)[1] == UHS_MKCHAR(expected),"relocated character");
+        xs = ((W *)xs)[2];
+      }
+      check(xs == uhs_mk_nil(rt),"string tail");
+    }
+  }
+  rt->roots = root.next;
+}
+
 /* With a low large-space threshold, force several growth steps and then
    repeated copies at constant capacity. Only one scoped root owns the list. */
 static void check_survivors(UhsRT *rt) {
@@ -376,6 +410,7 @@ int main(int argc, char **argv) {
   check(as_int(rt, list_head(rt, list)) == 1, "root survives explicit GC");
 
   rt->roots = 0;
+  check_strings(rt);
   check_survivors(rt);
   puts("runtime_direct_test: ok");
   return 0;

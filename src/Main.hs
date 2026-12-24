@@ -41,9 +41,8 @@ driver optimize dirs cpp links mode args = case args of
       compiled <- compileFile options optimize input src
       case compiled of
         Left err -> report input src err
-        Right code -> if mode == 0 then compileExecutable (reverse links) input src output code else do
-          generated <- programCode (mode == 2) code
-          hostWrite output generated
+        Right code -> if mode == 0 then compileExecutable (reverse links) input src output code
+                      else writeProgram output (mode == 2) code
     _ -> do
       putStrLn "usage: uhs [-iDIR ...] [-XCPP | -XAutoCPP] [-DNAME=value -IDIR -imacros FILE] [--no-opt] [--link FILE ... | --emit-c | --emit-module] INPUT.hs -o OUTPUT"
       hostExit
@@ -83,12 +82,13 @@ runCC args = do
       tool = if windows && compiler == "gcc" then "gcc" else quote compiler
   hostCommand (tool ++ " " ++ unwords (map quote args))
 
-compileExecutable :: [String] -> String -> String -> String -> String -> IO ()
+type Program = (Bool,[String]) -- needs platform adapter, validated C fragments
+
+compileExecutable :: [String] -> String -> String -> String -> Program -> IO ()
 compileExecutable links input src output code = do
       let cfile = output ++ ".uhs.c"
       object <- hostEnv "UHS_RTS_OBJECT"
-      generated <- programCode (not (null object)) code
-      hostWrite cfile generated
+      writeProgram cfile (not (null object)) code
       platform <- hostEnv "OS"
       let libs = if platform == "Windows_NT" then [] else ["-lm"]
           objects = if null object then [] else [fileArg object]
@@ -96,17 +96,19 @@ compileExecutable links input src output code = do
       ok <- runCC (["-std=c99",level,"-s",fileArg cfile] ++ objects ++ links ++ ["-o",fileArg output] ++ libs)
       if ok then return () else report input src "C ERROR: C compilation failed"
 
-programCode :: Bool -> String -> IO String
-programCode split generated = do
+writeProgram :: String -> Bool -> Program -> IO ()
+writeProgram output split (enabled,code) = do
   home <- hostEnv "UHS_HOME"
-  header <- if null home then return runtimeHeader else hostRead (home ++ "/rt/uhs.h")
-  if split then return (header ++ "\n" ++ generated) else do
-    tables <- if null home then return runtimeUnicode else hostRead (home ++ "/rt/unicode.h")
-    runtime <- if null home then return runtimeImplementation else hostRead (home ++ "/rt/rt.c")
-    let enabled = take (length platformFlag) generated == platformFlag
-    adapter <- if not enabled then return "" else if null home then return runtimePlatform else hostRead (home ++ "/rt/platform.h")
-    let flags = "\n#define UHS_STANDALONE 1\n#define UHS_NO_INVOKE_FALLBACK 1\n" ++ (if enabled then platformFlag else "")
-    return (header ++ flags ++ tables ++ "\n" ++ runtime ++ "\n" ++ adapter ++ "\n" ++ generated)
+  let source file embedded = if null home then return embedded else hostRead (home ++ "/rt/" ++ file)
+      flag = if enabled then platformFlag else ""
+  header <- source "uhs.h" runtimeHeader
+  prefix <- if split then return [header,"\n"] else do
+    tables <- source "unicode.h" runtimeUnicode
+    runtime <- source "rt.c" runtimeImplementation
+    adapter <- if enabled then source "platform.h" runtimePlatform else return ""
+    let flags = "\n#define UHS_STANDALONE 1\n#define UHS_NO_INVOKE_FALLBACK 1\n"
+    return [header,flags,flag,tables,"\n",runtime,"\n",adapter,"\n"]
+  hostWriteChunks output (prefix ++ (flag:code))
 
 platformFlag :: String
 platformFlag = "#define UHS_WITH_PLATFORM 1\n"
@@ -127,7 +129,7 @@ preludeLink = load emptyLink "Uhs.Base" >>= (\base -> load base "Uhs.Read")
 parseSource :: String -> Either String HsModule
 parseSource src = phase "LEX" (lexSource src) >>= (phase "PARSE" . parseModule)
 
-compileFile :: Project -> Bool -> String -> String -> IO (Either String String)
+compileFile :: Project -> Bool -> String -> String -> IO (Either String Program)
 compileFile options@(Project _ _ _ noPrelude) optimize input src = case parseSource src of
   Left err -> return (Left err)
   Right unit ->
@@ -185,7 +187,7 @@ loadUnit options@(Project roots _ _ noPrelude) active previous input src unit@(H
            (_,Just _) -> skip
            _ -> locate candidates
 
-finishProgram :: Bool -> Linked -> Either String String
+finishProgram :: Bool -> Linked -> Either String Program
 finishProgram optimize (Linked _ state env interfaces groups table) = do
   mainName <- maybe (Left "RENAME ERROR: no top-level main binding") Right (findMain table)
   phase "TYPE" (validateEntry state table env mainName)
@@ -199,7 +201,7 @@ finishProgram optimize (Linked _ state env interfaces groups table) = do
   LModule closures tops cons <- phase "CORE" (if optimize then optimizeModule prelude types ds live else closureConvert live)
   native <- phase "CORE" (foreignClosures ds)
   code <- phase "CODEGEN" (emitModule mainName (LModule (native ++ closures) tops cons))
-  pure (if platform then platformFlag ++ code else code)
+  pure (platform,code)
 
 findMain :: RenTable -> Maybe String
 findMain [] = Nothing

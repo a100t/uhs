@@ -199,7 +199,11 @@ def main():
         count += 1
         try:
             if args.errors:
-                failure_output(src, [compiler, '--emit-c', src.as_posix(), '-o', OUT / 'unexpected.c'])
+                dest = OUT / 'unexpected.c'
+                previous = b'/* last successful build */\n'
+                dest.write_bytes(previous)
+                failure_output(src, [compiler, '--emit-c', src.as_posix(), '-o', dest])
+                compare(previous, dest.read_bytes())
             else:
                 check(src, compiler, flags, extra, objects)
         except (sp.SubprocessError, RuntimeError, ValueError) as error:

@@ -42,12 +42,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('compiler',type=Path)
     parser.add_argument('sources',nargs='+',type=Path)
+    parser.add_argument('--out',type=Path,default=Path('test/bin/profile'),
+                        help='keep emitted modules in a separate directory for revision comparisons')
     args = parser.parse_args()
     os.environ.pop('UHS_HOME',None)
     exe = args.compiler.resolve(strict=True)
     print('compiler bytes:',exe.stat().st_size,'seed bytes:',Path('bootstrap/uhs.c').stat().st_size)
     print('src Haskell lines:',sum(len(p.read_bytes().splitlines()) for p in Path('src').rglob('*.hs')))
-    out = Path('test/bin/profile')
+    out = args.out
     out.mkdir(parents=True,exist_ok=True)
     for source in args.sources:
         dest = out / (source.stem+'.c')

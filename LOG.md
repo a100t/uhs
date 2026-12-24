@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,157,182-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,159,072-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 162 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 163 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,58 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Recursive list producers feeding strict folds
+### Lower peak memory during C emission
+
+`Emit.emitModule` checks all entries before opening the output, then
+`Main.writeProgram` writes the runtime and individual entries to one handle.
+This avoids copying the whole C program through multiple lists of characters.
+The driver passes the platform requirement directly. A compiler built with
+GHC 9.8.4 reproduced the full seed. MicroHs reproduced standalone `Hello`
+and split `Directories`. The diagnostics suite checks that a failed compile
+preserves an existing output. A separate 129-argument function also triggered
+the backend arity diagnostic without truncating the destination.
+
+`uhs_prepend_units` reserves up to 256 cons cells together for native strings,
+counted scalars, byte views and handle input. Each cell is independently
+movable. The suffix stays rooted without forcing the next read. `StringChunks`
+checks packed views, binary file contents, NULs, Unicode and handle lifetime;
+the direct C test collects while holding interior suffixes at batch boundaries.
+
+`python test/profile.py COMPILER test/e2e/Hello.hs test/e2e/ModuleGraph.hs
+src/Main.hs --out bin/PROFILE` produced matching modules across revisions
+on the same updated source tree. The self-module had 6,180,906 bytes on
+Windows, 13,373 entries, 79,347 frame slots and a maximum of 106. Instrumented
+`-Os -DUHS_STATS` compiler runs on that input:
+
+| Compiler | Cells | Allocated bytes | Reservations | Peak live bytes at GC | Copied bytes | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `c03d4d7` | 299,035,790 | 7,400,866,048 | 246,752,427 | 184,003,120 | 9,704,292,408 | 577.9 |
+| Fragment writes only | 263,593,487 | 6,550,577,288 | 229,085,144 | 69,016,928 | 7,308,791,952 | 240.1 |
+| With batched strings | 263,593,475 | 6,550,576,872 | 187,003,566 | 69,016,896 | 7,308,783,016 | 240.1 |
+
+Uninstrumented self-emission took 91.99 s / 578.2 MiB before and 79.98 s /
+240.5 MiB after in one pair of runs. Host load varied considerably. The
+compiler grew from 4,759,040 to 4,760,576 bytes; `src` has 11,555 Haskell lines.
+The unmodified Koka 3.2.2 build, native and JS runs and negative diagnostic
+passed with fresh build directories.
+
+Two new workloads use overlapping byte views and decimal line wrapping.
+Standalone `-Os` builds at `z` kept the same allocation counts but reduced
+reservations from 1,239,096 to 634,108 (`ByteWindows`) and 898,032 to 379,798
+(`PageLines`). Seven-run medians in ms including startup, old/new/GHC -O2:
+130.03/127.75/33.91 and 132.73/125.74/56.35. Both are still slower than GHC.
+
+All 23 `test/stress.py` outputs matched GHC in the split-runtime run. UHS
+had lower five-run medians on 16, including all eight local stress inputs.
+GHC won both new workloads, edit distance, merge sort, packets, segments
+and threshold. Split builds exclude the one-time runtime build. Standalone
+builds of stress 2, merge sort and windowed took 11.23/11.28/8.40 s versus
+4.23/5.08/3.74 s for GHC. `test/throughput.py` seed 49831 (seven samples)
+matched GHC on all 21 generated programs and three inputs, with lower UHS
+medians. Both UHS compilers used the same `-O2` runtime there, so identical
+cell counts and executable sizes are expected; this doesn't measure batching.
+
+### Recursive list producers feeding strict folds (`c03d4d7`)
 
 `Fusion.producerFold` offers a scalar alternative for a directly consumed
 recursive Int list. It threads an accumulator through the producer's stops,

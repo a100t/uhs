@@ -514,24 +514,50 @@ W uhs_mk_nil(UhsRT *rt) {
   return UHS_NIL;
 }
 
+/* Each cell in a reservation has its own header. The collector can move
+   or discard them independently. Initialize without further allocation. */
+static W *uhs_list_space(UhsRT *rt, size_t extra_words, size_t extra_cells) {
+  W *p = (W *)uhs_alloc(rt,3 + extra_words);
+#ifdef UHS_STATS
+  uhs_cells += extra_cells;
+#else
+  (void)extra_cells;
+#endif
+  p[0] = (W)&uhs_info_cons2;
+  return p;
+}
+
+/* The input is stable native storage, or a view whose owner the caller
+   roots. Only the suffix is a managed pointer across reservations. Do not
+   inspect it: it may be the next lazy read on an open handle. */
+enum UhsUnits { UHS_SCALARS, UHS_OCTETS, UHS_BYTES };
+static W uhs_prepend_units(UhsRT *rt, const void *src, size_t count, enum UhsUnits kind, W tail) {
+  UhsRoot root;
+  uhs_push_root(rt,&root,&tail);
+  while (count) {
+    size_t n = count > 256 ? 256 : count;
+    W *base = uhs_list_space(rt,3*(n-1),n-1);
+    while (n) {
+      --count;
+      uint32_t c = kind == UHS_SCALARS ? ((const uint32_t *)src)[count]
+                                       : ((const unsigned char *)src)[count];
+      W *p = base + 3*(--n);
+      p[0] = (W)&uhs_info_cons2;
+      p[1] = kind == UHS_BYTES ? UHS_MKINT(c) : UHS_MKCHAR(c);
+      p[2] = tail;
+      tail = (W)p;
+    }
+  }
+  uhs_pop_root(rt,&root);
+  return tail;
+}
+
 W uhs_mk_chars(UhsRT *rt, const uint32_t *s, size_t count) {
-  W list = UHS_NIL;
-  while (count) list = uhs_mk_cons(rt, UHS_MKCHAR(s[--count]), list);
-  return list;
+  return uhs_prepend_units(rt,s,count,UHS_SCALARS,UHS_NIL);
 }
 
 W uhs_mk_string(UhsRT *rt, const char *s) {
-  W lst = uhs_mk_nil(rt);
-  UhsRoot root;
-  size_t len = strlen(s);
-  size_t i;
-  uhs_push_root(rt, &root, &lst);
-  for (i = len; i > 0; i--) {
-    W c = UHS_MKCHAR((unsigned char)s[i - 1]);
-    lst = uhs_mk_cons(rt, c, lst);
-  }
-  uhs_pop_root(rt, &root);
-  return lst;
+  return uhs_prepend_units(rt,s,strlen(s),UHS_OCTETS,UHS_NIL);
 }
 
 /* ---------------- direct-C eval/apply and builtins ----------------
@@ -1826,20 +1852,6 @@ static int uhs_equal(UhsRT *rt, W a, W b) {
 
 /* ---------------- lazy list implementations ---------------- */
 
-/* Reserve a cons and its lazy fields together. Each has its own header,
-   so after publication GC can copy or discard any of them independently.
-   Only read rooted inputs after this call; initialize without allocating. */
-static W *uhs_list_space(UhsRT *rt, size_t extra_words, size_t extra_cells) {
-  W *p = (W *)uhs_alloc(rt,3 + extra_words);
-#ifdef UHS_STATS
-  uhs_cells += extra_cells;
-#else
-  (void)extra_cells;
-#endif
-  p[0] = (W)&uhs_info_cons2;
-  return p;
-}
-
 static W uhs_list_step(UhsRT *rt, UhsInfo *op, W xs, W arg) {
   W s[] = {xs,arg};
   UhsFrame frame = {rt->frames,s,2};
@@ -2409,11 +2421,8 @@ int uhs_callback_string(int handle, const char *utf8) {
 static W uhs_text_list(UhsRT *rt, W value) {
   const unsigned char *data = uhs_view_data(value);
   size_t len = uhs_view_len(value);
-  if (uhs_info_at((W *)value) == &uhs_info_bytes) {
-    W xs = UHS_NIL;
-    for (size_t i = len; i > 0; --i) xs = uhs_mk_cons(rt,UHS_MKCHAR(data[i-1]),xs);
-    return xs;
-  }
+  if (uhs_info_at((W *)value) == &uhs_info_bytes)
+    return uhs_prepend_units(rt,data,len,UHS_OCTETS,UHS_NIL);
   return uhs_utf8_list(rt,data,len);
 }
 
@@ -2719,8 +2728,7 @@ static W uhs_lazy_input(UhsRT *rt, W handle) {
     if (s->file == stdin && c == '\n') break;
   }
   W tail = s->file ? uhs_make_node(rt,&uhs_read_chunk,1,handle,0,0) : UHS_NIL;
-  while (count) tail = uhs_mk_cons(rt,UHS_MKCHAR(chars[--count]),tail);
-  return tail;
+  return uhs_prepend_units(rt,chars,count,UHS_SCALARS,tail);
 }
 
 static W uhs_stream_input(UhsRT *rt, W handle, UhsStream *s, int op) {
@@ -3110,10 +3118,7 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
     }
     case L_BUNPACK: {
       a = uhs_eval(rt,a);
-      const unsigned char *data = uhs_view_data(a);
-      result = UHS_NIL;
-      for (size_t i = uhs_view_len(a); i > 0; --i)
-        result = uhs_mk_cons(rt,UHS_MKINT(data[i-1]),result);
+      result = uhs_prepend_units(rt,uhs_view_data(a),uhs_view_len(a),UHS_BYTES,UHS_NIL);
       break;
     }
     case L_TEMPTY: case L_BEMPTY: result = uhs_new_packed(rt,0,0,label == L_BEMPTY); break;

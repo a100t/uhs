@@ -7,7 +7,7 @@ import System.Directory (doesFileExist)
 import System.Environment (getArgs, lookupEnv)
 import Foreign.C.Types (CInt(..))
 import System.Exit (ExitCode(..))
-import System.IO (stderr, hPutStr, hFlush, writeFile)
+import System.IO (stderr, hPutStr, hFlush, withFile, IOMode(WriteMode))
 
 hostArgs :: IO [String]
 hostArgs = getArgs
@@ -18,8 +18,8 @@ hostRead = readFile
 hostExists :: String -> IO Bool
 hostExists = doesFileExist
 
-hostWrite :: String -> String -> IO ()
-hostWrite = writeFile
+hostWriteChunks :: String -> [String] -> IO ()
+hostWriteChunks path chunks = withFile path WriteMode (\h -> mapM_ (hPutStr h) chunks)
 
 hostError :: String -> IO ()
 hostError = hPutStr stderr

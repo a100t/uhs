@@ -36,7 +36,7 @@ to `src/Uhs/`.
 | `loadUnit` → `linkUnit` | `Link.hs` loads imports before their users. `Fixity.hs` resolves operators, records and `do`. `Ren.hs` gives each binding a unique name. |
 | `inferUnit` → `specializeUses` | `Type.hs` checks mutually recursive bindings together. `Specialize.hs` replaces overloaded operations with concrete implementations or dictionary arguments. |
 | `finishProgram` → `desugarModule` | `Core.hs` turns equations and patterns into a smaller expression language. `closureConvertWith` makes each function's captured variables explicit. |
-| `emitModule` | `Emit.hs` starts at the renamed `main`, keeps reachable closures, and emits their C entries. `rt/uhs.h` defines the entry layout. `rt/rt.c` evaluates lazy values and runs IO. |
+| `emitModule` → `writeProgram` | `Emit.hs` keeps closures reachable from `main` and checks their C entries before the driver opens the output. `Main.hs` writes the runtime and entries in fragments. `rt/uhs.h` defines the entry layout. `rt/rt.c` evaluates lazy values and runs IO. |
 
 For a first read, follow `--no-opt`. In optimized mode `EGraph.hs` compares
 equivalent expressions within one lexical scope. For example, it can pass
