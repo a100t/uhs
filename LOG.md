@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,050,527-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,048,318-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 157 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 158 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,27 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Runtime-selected arithmetic functions
+### Lazy list reservations
+
+Map, filter and append share a spine step. They and enumerations reserve
+the cons and delayed fields together. Each node has its own header so
+keeping one does not retain its neighbors. `UHS_STATS` distinguishes
+logical cells from allocator reservations. `ListSpines` covers shared
+tails, skipped exceptions, infinite inputs and extreme enumeration steps.
+
+`Segments` at `z` used 273,189 reservations for 410,272 cells / 8,875,424
+bytes vs 424,912 cells / 9,226,784 bytes at `459c28f`. Peak live bytes
+observed at collection rose from 1,465,568 to 1,501,040. The direct runtime
+test used 24,245 reservations for 44,271 cells with a 128-word initial heap.
+This change removed 40 net lines of runtime C.
+
+All 19 outputs matched in the five-sample split-runtime run. UHS ran
+faster on 13. GHC won on stress input 8 (1.306 vs 1.322 s), edit distance,
+merge sort, packets, segments and threshold. The compiler was 4,681,216
+bytes. Self-emission took 60.79 s / 570.8 MiB peak. The C-only bootstrap,
+independent GHC-built compiler and self-hosted compiler agreed on the seed.
+
+### Runtime-selected arithmetic functions (`459c28f`)
 
 `Worker.callbackPlan` handles monomorphic tail loops that carry Int
 functions of one to four arguments. The entry inspects the function tags

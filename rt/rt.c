@@ -46,15 +46,15 @@ static size_t uhs_gc_count = 0;
 /* Compile the runtime with -DUHS_STATS to measure allocation separately
    from timings. The ordinary runtime has no per-allocation counters. */
 #ifdef UHS_STATS
-static uint64_t uhs_cells, uhs_words, uhs_limb_requests, uhs_limb_mallocs;
+static uint64_t uhs_cells, uhs_words, uhs_limb_requests, uhs_limb_mallocs, uhs_reservations;
 static size_t uhs_max_live;
 static uint64_t uhs_copied;
 static void uhs_stats(void) {
-  fprintf(stderr,"UHS cells=%llu bytes=%llu collections=%zu space_bytes=%zu limb_requests=%llu limb_mallocs=%llu max_live_bytes=%zu copied_bytes=%llu\n",
+  fprintf(stderr,"UHS cells=%llu bytes=%llu collections=%zu space_bytes=%zu limb_requests=%llu limb_mallocs=%llu max_live_bytes=%zu copied_bytes=%llu reservations=%llu\n",
     (unsigned long long)uhs_cells,(unsigned long long)(uhs_words*sizeof(W)),
     uhs_gc_count,uhs_heapW*sizeof(W),(unsigned long long)uhs_limb_requests,
     (unsigned long long)uhs_limb_mallocs,uhs_max_live*sizeof(W),
-    (unsigned long long)(uhs_copied*sizeof(W)));
+    (unsigned long long)(uhs_copied*sizeof(W)),(unsigned long long)uhs_reservations);
 }
 #endif
 
@@ -379,6 +379,7 @@ W uhs_alloc(UhsRT *rt, size_t n) {
   rt->hp += n;
   rt->alloced += n;
 #ifdef UHS_STATS
+  ++uhs_reservations;
   ++uhs_cells;
   uhs_words += n;
 #endif
@@ -1815,104 +1816,61 @@ static int uhs_equal(UhsRT *rt, W a, W b) {
 
 /* ---------------- lazy list implementations ---------------- */
 
-static W uhs_b_append(UhsRT *rt, W xs, W ys) {
-  UhsRoot rx, ry;
-  W result;
-  uhs_push_root(rt, &rx, &xs);
-  uhs_push_root(rt, &ry, &ys);
-  xs = uhs_eval(rt, xs);
-  if (xs == 0 || UHS_ISIMM(xs)) { uhs_die("++: expected list"); result = 0; }
-  else if ((uhs_info_at((W *)xs))->tag == 3) result = ys;
-  else if ((uhs_info_at((W *)xs))->tag == 2) {
-    W h = ((W *)xs)[1], t = ((W *)xs)[2], rest;
-    UhsRoot rh, rt_, rr;
-    uhs_push_root(rt, &rh, &h);
-    uhs_push_root(rt, &rt_, &t);
-    rest = uhs_make_node(rt, &uhs_info_h_append, 2, t, ys, 0);
-    uhs_push_root(rt, &rr, &rest);
-    result = uhs_mk_cons(rt, h, rest);
-    uhs_pop_root(rt, &rr);
-    uhs_pop_root(rt, &rt_);
-    uhs_pop_root(rt, &rh);
-  } else {
-    uhs_die("++: expected list");
-    result = 0;
-  }
-  uhs_pop_root(rt, &ry);
-  uhs_pop_root(rt, &rx);
-  return result;
+/* Reserve a cons and its lazy fields together. Each has its own header,
+   so after publication GC can copy or discard any of them independently.
+   Only read rooted inputs after this call; initialize without allocating. */
+static W *uhs_list_space(UhsRT *rt, size_t extra_words, size_t extra_cells) {
+  W *p = (W *)uhs_alloc(rt,3 + extra_words);
+#ifdef UHS_STATS
+  uhs_cells += extra_cells;
+#else
+  (void)extra_cells;
+#endif
+  p[0] = (W)&uhs_info_cons2;
+  return p;
 }
 
-static W uhs_b_map(UhsRT *rt, W f, W xs) {
-  UhsRoot rf, rx;
-  W result;
-  uhs_push_root(rt, &rf, &f);
-  uhs_push_root(rt, &rx, &xs);
-  xs = uhs_eval(rt, xs);
-  if (xs == 0 || UHS_ISIMM(xs)) { uhs_die("map: expected list"); result = 0; }
-  else if ((uhs_info_at((W *)xs))->tag == 3) result = UHS_NIL;
-  else if ((uhs_info_at((W *)xs))->tag == 2) {
-    W h = ((W *)xs)[1], t = ((W *)xs)[2], mapped, rest;
-    UhsRoot rh, rt_, rm, rr;
-    uhs_push_root(rt, &rh, &h);
-    uhs_push_root(rt, &rt_, &t);
-    mapped = uhs_make_node(rt, &uhs_info_h_apply, 2, f, h, 0);
-    uhs_push_root(rt, &rm, &mapped);
-    rest = uhs_make_node(rt, &uhs_info_h_map, 2, f, t, 0);
-    uhs_push_root(rt, &rr, &rest);
-    result = uhs_mk_cons(rt, mapped, rest);
-    uhs_pop_root(rt, &rr);
-    uhs_pop_root(rt, &rm);
-    uhs_pop_root(rt, &rt_);
-    uhs_pop_root(rt, &rh);
-  } else {
-    uhs_die("map: expected list");
-    result = 0;
-  }
-  uhs_pop_root(rt, &rx);
-  uhs_pop_root(rt, &rf);
-  return result;
-}
-
-static W uhs_b_filter(UhsRT *rt, W p, W xs) {
-  UhsRoot rp, rx;
-  W result = 0;
-  uhs_push_root(rt, &rp, &p);
-  uhs_push_root(rt, &rx, &xs);
+static W uhs_list_step(UhsRT *rt, UhsInfo *op, W xs, W arg) {
+  W s[] = {xs,arg};
+  UhsFrame frame = {rt->frames,s,2};
+  int append = op == &uhs_info_h_append, map = op == &uhs_info_h_map;
+  rt->frames = &frame;
   for (;;) {
-    UhsInfo *info;
-    xs = uhs_eval(rt, xs);
-    if (xs == 0 || UHS_ISIMM(xs)) uhs_die("filter: expected list");
-    info = uhs_info_at((W *)xs);
-    if (info->tag == 3) { result = UHS_NIL; break; }
-    if (info->tag != 2) uhs_die("filter: expected list");
-    {
-      W h = ((W *)xs)[1], t = ((W *)xs)[2], keep;
-      UhsRoot rh, rt_, rk;
-      int accepted;
-      uhs_push_root(rt, &rh, &h);
-      uhs_push_root(rt, &rt_, &t);
-      keep = uhs_apply(rt, p, h);
-      uhs_push_root(rt, &rk, &keep);
-      accepted = uhs_expect_bool(rt, keep);
-      if (accepted) {
-        W rest = uhs_make_node(rt, &uhs_info_h_filter, 2, p, t, 0);
-        UhsRoot rr;
-        uhs_push_root(rt, &rr, &rest);
-        result = uhs_mk_cons(rt, h, rest);
-        uhs_pop_root(rt, &rr);
-      }
-      uhs_pop_root(rt, &rk);
-      uhs_pop_root(rt, &rt_);
-      uhs_pop_root(rt, &rh);
-      if (accepted) break;
-      xs = t;
+    int tag = uhs_match_tag(rt,&s[0]);
+    if (tag == 3) {
+      rt->frames = frame.next;
+      return append ? s[1] : UHS_NIL;
     }
+    if (tag != 2) uhs_die(append ? "++: expected list" : map ? "map: expected list" : "filter: expected list");
+    if (append || map || uhs_expect_bool(rt,uhs_apply(rt,s[1],((W *)s[0])[1]))) break;
+    s[0] = ((W *)s[0])[2];
   }
-  uhs_pop_root(rt, &rx);
-  uhs_pop_root(rt, &rp);
-  return result;
+  /* Only skip the tail thunk when [] is already visible. */
+  W tail = ((W *)s[0])[2];
+  int last = tail && UHS_ISPTR(tail) && uhs_info_at((W *)tail)->tag == 3;
+  size_t extra = map + !last;
+  W *p = uhs_list_space(rt,3*extra,extra);
+  W *src = (W *)s[0];
+  p[1] = src[1];
+  if (map) {
+    p[1] = (W)(p+3);
+    p[3] = (W)&uhs_info_h_apply; p[4] = s[1]; p[5] = src[1];
+  }
+  if (last) p[2] = append ? s[1] : UHS_NIL;
+  else {
+    W *rest = p + (map ? 6 : 3);
+    p[2] = (W)rest;
+    rest[0] = (W)op;
+    rest[1] = append ? src[2] : s[1];
+    rest[2] = append ? s[1] : src[2];
+  }
+  rt->frames = frame.next;
+  return (W)p;
 }
+
+static W uhs_b_append(UhsRT *rt, W xs, W ys) { return uhs_list_step(rt,&uhs_info_h_append,xs,ys); }
+static W uhs_b_map(UhsRT *rt, W f, W xs) { return uhs_list_step(rt,&uhs_info_h_map,xs,f); }
+static W uhs_b_filter(UhsRT *rt, W p, W xs) { return uhs_list_step(rt,&uhs_info_h_filter,xs,p); }
 
 static W uhs_b_concat(UhsRT *rt, W xss) {
   UhsRoot rx;
@@ -2174,8 +2132,9 @@ static int64_t uhs_enum_code(W value) {
 }
 
 static W uhs_b_enum(UhsRT *rt, int label, W a, W b, W c) {
-  UhsRoot ra, rb, rc;
-  W result, tail = UHS_NIL;
+  W s[] = {a,b,c,0};
+  UhsFrame frame = {rt->frames,s,4};
+  UhsInfo *tail = NULL;
   int stepped = label == L_ENUMFROMTHEN || label == L_ENUMFROMTHENTO ||
                 label == L_H_ENUMFROMTHEN || label == L_H_ENUMFROMTHENTO;
   int bounded = label == L_ENUMFROMTO || label == L_ENUMFROMTHENTO ||
@@ -2183,56 +2142,57 @@ static W uhs_b_enum(UhsRT *rt, int label, W a, W b, W c) {
   int descending = 0, kind;
   int64_t here, bound;
   uint64_t step = 1, remaining;
-  uhs_push_root(rt, &ra, &a);
-  uhs_push_root(rt, &rb, &b);
-  uhs_push_root(rt, &rc, &c);
-  a = uhs_eval(rt, a);
-  kind = uhs_enum_kind(a);
+  rt->frames = &frame;
+  s[0] = uhs_eval(rt,s[0]);
+  kind = uhs_enum_kind(s[0]);
   if (kind == 0) uhs_die("enum: expected Int or Char");
-  here = uhs_enum_code(a);
+  here = uhs_enum_code(s[0]);
   if (stepped) {
-    int64_t second;
-    b = uhs_eval(rt, b);
-    if (uhs_enum_kind(b) != kind) uhs_die("enum: step type mismatch");
-    second = uhs_enum_code(b);
+    s[1] = uhs_eval(rt,s[1]);
+    if (uhs_enum_kind(s[1]) != kind) uhs_die("enum: step type mismatch");
+    int64_t second = uhs_enum_code(s[1]);
     descending = second < here;
     step = descending ? (uint64_t)here - (uint64_t)second
                       : (uint64_t)second - (uint64_t)here;
   }
   if (bounded) {
-    c = uhs_eval(rt, stepped ? c : b);
-    if (uhs_enum_kind(c) != kind) uhs_die("enum: bound type mismatch");
-    bound = uhs_enum_code(c);
+    s[2] = uhs_eval(rt, stepped ? s[2] : s[1]);
+    if (uhs_enum_kind(s[2]) != kind) uhs_die("enum: bound type mismatch");
+    bound = uhs_enum_code(s[2]);
   } else bound = kind == 1 ? (descending ? INT64_MIN : INT64_MAX)
                            : (descending ? 0 : 0x10ffff);
   if (descending ? here < bound : here > bound) {
-    result = UHS_NIL;
-  } else {
-    /* Unsigned distances represent even maxBound - minBound exactly. Never
-       materialize a successor beyond the endpoint, even for implicit bounds. */
-    remaining = descending ? (uint64_t)here - (uint64_t)bound
-                           : (uint64_t)bound - (uint64_t)here;
-    if (step <= remaining) {
-      if (!stepped) {
-        b = kind == 1 ? uhs_mk_int(rt, here + 1) : UHS_MKCHAR(here + 1);
-        tail = bounded ? uhs_make_node(rt, &uhs_info_h_enumfromto, 2, b, c, 0)
-                       : uhs_make_node(rt, &uhs_info_h_enumfrom, 1, b, 0, 0);
-      } else if (step > remaining - step) {
-        tail = uhs_mk_cons(rt, b, UHS_NIL);
-      } else {
-        uint64_t delta = descending ? 0 - step : step;
-        int64_t next = uhs_bits_to_i64((uint64_t)here + delta + delta);
-        W nextv = kind == 1 ? uhs_mk_int(rt, next) : UHS_MKCHAR(next);
-        tail = bounded ? uhs_make_node(rt, &uhs_info_h_enumfromthento, 3, b, nextv, c)
-                       : uhs_make_node(rt, &uhs_info_h_enumfromthen, 2, b, nextv, 0);
-      }
-    }
-    result = uhs_mk_cons(rt, a, tail);
+    rt->frames = frame.next;
+    return UHS_NIL;
   }
-  uhs_pop_root(rt, &rc);
-  uhs_pop_root(rt, &rb);
-  uhs_pop_root(rt, &ra);
-  return result;
+  /* Unsigned distances represent even maxBound - minBound exactly. Keep
+     the tail payload in s[1..3] across boxing and the final allocation. */
+  remaining = descending ? (uint64_t)here - (uint64_t)bound
+                         : (uint64_t)bound - (uint64_t)here;
+  if (step <= remaining) {
+    if (!stepped) {
+      s[1] = kind == 1 ? uhs_mk_int(rt,here+1) : UHS_MKCHAR(here+1);
+      tail = bounded ? &uhs_info_h_enumfromto : &uhs_info_h_enumfrom;
+    } else if (step > remaining - step) {
+      s[2] = UHS_NIL;
+      tail = &uhs_info_cons2;
+    } else {
+      uint64_t delta = descending ? 0 - step : step;
+      int64_t next = uhs_bits_to_i64((uint64_t)here + delta + delta);
+      s[3] = s[2];
+      s[2] = kind == 1 ? uhs_mk_int(rt,next) : UHS_MKCHAR(next);
+      tail = bounded ? &uhs_info_h_enumfromthento : &uhs_info_h_enumfromthen;
+    }
+  }
+  W *p = uhs_list_space(rt,tail ? 1+tail->size : 0,tail != NULL);
+  p[1] = s[0];
+  p[2] = tail ? (W)(p+3) : UHS_NIL;
+  if (tail) {
+    p[3] = (W)tail;
+    memcpy(p+4,s+1,tail->size * sizeof(W));
+  }
+  rt->frames = frame.next;
+  return (W)p;
 }
 
 /* ---------------- show, strings and delayed IO helpers ---------------- */
