@@ -51,6 +51,8 @@ when a producer and consumer can share a loop. For example, a strict fold
 over `filter` can skip rejected elements without building a second list.
 When the step needs both `Int` arguments in a known order, the runtime can
 keep the accumulator unboxed from the first accepted element onward.
+For a directly consumed recursive list, the optimizer can also move the
+fold into the producer's loop and avoid allocating the input list itself.
 
 Three rules explain much of the code:
 

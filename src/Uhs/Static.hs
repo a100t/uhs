@@ -1,7 +1,7 @@
 -- Bounded specializations for calls with a known function or instance.
 -- Only scalar copies are admitted. The ordinary entry remains available
 -- to partial applications, escaping functions and other instantiations.
-module Uhs.Static (versions) where
+module Uhs.Static (versions, fits) where
 
 import Uhs.Core
 import Uhs.Index
@@ -54,7 +54,7 @@ versions types bs = take 32 [result | group <- groupNames owner sites,
           int = TCon "Int"
           sig = Scheme [] (foldr (\_ t -> TFun int t) int ps)
       case body of
-        Match xs cs | [a | Var a <- xs] == args && length xs == length args && small body <= 160 -> do
+        Match xs cs | [a | Var a <- xs] == args && length xs == length args && fits 160 body -> do
           rows <- mapM (specialize n name i v value) cs
           let copy = Match (map Var ps) rows
               known = if i == 0 && isQualifiedFunction n then Vacant else
@@ -71,16 +71,22 @@ omit i xs = take i xs ++ drop (i+1) xs
 -- Retain local value sharing, but never duplicate local function IDs used
 -- by the interprocedural demand table. Generated comparison lambdas are
 -- the only binders inside an application that can be discharged here.
-small :: Expr -> Int
-small (App f x) = 1 + small f + small x
-small (Lam _ x) = 1 + small x
-small (Let bs e) = small e + sum [case x of { Lam _ _ -> 161; _ -> 1 + small x } | Bind _ x <- bs]
-small (Match xs cs) = sum (map small xs) + sum (map row cs)
+fits :: Int -> Expr -> Bool
+fits limit body = size body limit >= 0
   where
-    row (Clause _ (Body x)) = 1 + small x
-    row (Clause _ (Guards gs)) = 1 + sum [small g + small x | (g,x) <- gs]
-    row _ = 161
-small _ = 1
+    size _ n | n <= 0 = -1
+    size (App f x) n = size x (size f (n-1))
+    size (Lam _ x) n = size x (n-1)
+    size (Let bs e) n = size e (spend binding bs (n-1))
+    size (Match xs cs) n = spend row cs (spend size xs (n-1))
+    size _ n = n-1
+    binding (Bind _ (Lam _ _)) _ = -1
+    binding (Bind _ e) n = size e (n-1)
+    row (Clause _ (Body x)) n = size x (n-1)
+    row (Clause _ (Guards gs)) n = spend (\(g,x) k -> size x (size g (k-1))) gs n
+    row _ _ = -1
+    spend _ [] n = n
+    spend f (x:xs) n = if n <= 0 then -1 else spend f xs (f x n)
 
 specialize :: String -> String -> Int -> String -> Expr -> Clause -> Maybe Clause
 specialize original name i actual value (Clause ps rhs) = case drop i ps of

@@ -27,7 +27,7 @@ data Expr
   | Lam String Expr
   | Let [Bind] Expr
   | Match [Expr] [Clause]
-  | RunKernel [Expr] String -- private, demand-checked scalar loop from extraction
+  | RunKernel [Expr] LExpr -- closed, demand-checked entry selected during extraction
 
 data Bind = Bind String Expr
 
@@ -664,12 +664,12 @@ convertExpr :: [String] -> Expr -> C LExpr
 convertExpr available expr = case expr of
   Var name -> pure (LVar name)
   Lit literal -> pure (LLit literal)
-  RunKernel args code -> do
+  RunKernel args entry -> do
     -- As with user functions, keep argument evaluation in the entry. A
     -- consumer inside a lazy tuple must not force its bounds at allocation.
     name <- freshClosureName
     let n = length args
-    addClosure (LClosure name LFun [] (replicate n "") (LKernel [(i,False) | i <- [0..n-1]] code))
+    addClosure (LClosure name LFun [] (replicate n "") entry)
     convertApp available (Var name) args
   -- When a primitive already demands n first, let the evaluator suspend
   -- its update instead of entering the RHS on the native stack. This also

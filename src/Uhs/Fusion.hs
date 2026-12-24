@@ -1,11 +1,13 @@
 -- Specialize closed scalar loops before closure conversion. Only expressions
 -- proven total on machine integers are admitted inside the loop. The outer
 -- argument must be demanded even on the first (possibly empty) iteration.
-module Uhs.Fusion (fuseLoops, treeRules, rangeMap, listReducer, rangeUse, strictFold) where
+module Uhs.Fusion (fuseLoops, treeRules, rangeMap, listReducer, rangeUse, strictFold, producerFold) where
 
 import Uhs.Core
 import Uhs.Index
 import Uhs.Type (Type(..), Scheme(..))
+import Uhs.Worker (streamWorker)
+import Uhs.Static (fits)
 
 type Env = [(String,Expr)]
 type Code = Either () String
@@ -153,7 +155,8 @@ finish x = "t[0] = uhs_mk_int(rt,uhs_bits_to_i64(" ++ x ++ ")); break;\n"
 strictInt :: [String] -> Expr -> Maybe [String]
 strictInt names (Var n) | n `elem` names = Just [n]
 strictInt _ (Lit (LInt _)) = Just []
-strictInt ns (App (App (Var "mod") a) (Lit (LInt d))) | d > 0 = strictInt ns a
+strictInt ns (App (App (Var op) a) (Lit (LInt d)))
+  | d > 0 && op `elem` ["div","mod","quot","rem"] = strictInt ns a
 strictInt ns (App (App (Var op) a) b) | op `elem` ["+","-","*"] = do
   x <- strictInt ns a
   y <- strictInt ns b
@@ -185,7 +188,7 @@ listReducer (Bind f fun) = case equations fun of
 -- First two slots are forced only on demand. The subtraction is unsigned
 -- and done after comparing signed bounds, including the 2^64-element case.
 rangeUse :: (Expr,Expr,String) -> Int -> String -> [Expr] -> Expr
-rangeUse (lo,hi,mapper) skip op args = RunKernel (lo:hi:args) code
+rangeUse (lo,hi,mapper) skip op args = RunKernel (lo:hi:args) (LKernel [(i,False) | i <- [0..1+length args]] code)
   where
     start = "uint64_t i=v0,skip=" ++ show skip ++ ";\n"
     empty = "uhs_bits_to_i64(i)>uhs_bits_to_i64(v1) || v1-i<skip"
@@ -199,6 +202,77 @@ rangeUse (lo,hi,mapper) skip op args = RunKernel (lo:hi:args) code
 -- from the consumer, then feed each element through them in source order.
 -- A filter skips later stages, not the final range bound check.
 data Stage = MapStep Expr | FilterStep Expr
+
+-- Turn a directly consumed unfold into ordinary worker input. A nil exits,
+-- a bare recursive call skips, and a cons updates the accumulator before
+-- advancing. The worker checker rejects effects, partial operations, free
+-- variables and recursive calls other than tail transfers. The producer's
+-- original entry remains available to shared or escaping uses.
+producerFold :: Names Scheme -> [Bind] -> (Expr -> [Expr] -> Maybe Expr) -> Expr -> Expr -> Expr -> Maybe Expr
+producerFold types bs expand = fuse
+  where
+    sources = indexNames [(n,(ps,body)) | Bind n rhs@(Lam _ _) <- bs,
+      Just (Scheme [] ty) <- [findName n types],(ps,body) <- [lambdaSpine rhs],
+      length ps <= 6,ty == foldr (\_ -> TFun int) (TList int) ps,fits 96 body]
+    int = TCon "Int"
+    acc = "\0streamAcc"
+    loop = "\0streamLoop"
+    item i = "\0streamItem" ++ show i
+    fuse f seed@(Lit (LInt _)) xs = stages f seed [] xs
+    fuse _ _ _ = Nothing
+    stages step seed ops (App (App (Var op) f) xs) | op == "map" || op == "filter" =
+      if length ops >= 4 then Nothing else
+        stages step seed ((if op == "map" then MapStep f else FilterStep f):ops) xs
+    stages step seed ops xs = do
+      (name,actual) <- spine xs []
+      (ps,body) <- findName name sources
+      (maps,update) <- process step 0 ops
+      let params = ps ++ [acc]
+          row (Clause pats r) = fmap (Clause (pats ++ [PVar acc])) (right r)
+          right (Body e) = fmap Body (out e)
+          right (Guards gs) = fmap Guards (mapM (\(g,e) -> fmap ((,) g) (out e)) gs)
+          right _ = Nothing
+          out (Var "[]") = Just (Var acc)
+          out (Let defs e) = fmap (Let defs) (out e)
+          out (Match [g] [Clause [PCon "True" []] (Body a),Clause [PCon "False" []] (Body b)]) = do
+            t <- out a
+            f <- out b
+            pure (branch g t f)
+          out (App (App (Var ":") h) rest) = do
+            next <- advance rest update
+            pure (foldr bindItem next ((item 0,h):maps))
+          out e = advance e (Var acc)
+          advance (Var "[]") a = Just a
+          advance e a = case spine e [] of
+            Just (g,ys) | g == name && length ys == length ps -> Just (foldl App (Var loop) (ys ++ [a]))
+            _ -> Nothing
+      case body of
+        Match vars rows | length actual == length ps && length vars == length ps && [v | Var v <- vars] == ps -> do
+          cs <- mapM row rows
+          let fused = Match (map Var params) cs
+          if fits 256 fused then streamWorker loop params (actual ++ [seed]) fused else Nothing
+        _ -> Nothing
+    spine (App f x) args = spine f (x:args)
+    spine (Var n) args = Just (n,args)
+    spine _ _ = Nothing
+    branch g t f = Match [g] [Clause [PCon "True" []] (Body t),Clause [PCon "False" []] (Body f)]
+    bindItem (n,x) e = Let [Bind n x] (App (App (Var "seq") (Var n)) e)
+    -- Each map gets a fresh slot, so multiple uses share one computation.
+    -- Only total arithmetic may move before a filter. Rejection preserves
+    -- the accumulator and does not duplicate the producer's transition.
+    process step i [] = do
+      update <- expand step [Var acc,Var (item i)]
+      used <- strictInt [acc,item i] update
+      if acc `elem` used && item i `elem` used then Just ([],update) else Nothing
+    process step i (FilterStep f:rest) = do
+      g <- expand f [Var (item i)]
+      (bs,next) <- process step i rest
+      pure (bs,branch g next (Var acc))
+    process step i (MapStep f:rest) = do
+      x <- expand f [Var (item i)]
+      _ <- strictInt [item i] x
+      (bs,next) <- process step (i+1) rest
+      pure ((item (i+1),x):bs,next)
 
 stream :: String -> Env -> Expr -> Code
 stream arg env expression = case expression of

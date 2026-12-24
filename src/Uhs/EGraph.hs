@@ -5,7 +5,7 @@ module Uhs.EGraph (optimizeModule) where
 import Uhs.Core
 import Uhs.Demand (demands)
 import Uhs.Ast (HsDecl)
-import Uhs.Fusion (fuseLoops, treeRules, rangeMap, rangeUse, listReducer, strictFold)
+import Uhs.Fusion (fuseLoops, treeRules, rangeMap, rangeUse, listReducer, strictFold, producerFold)
 import Uhs.Index
 import Uhs.Kernel (kernelPlans)
 import Uhs.Static (versions)
@@ -93,6 +93,7 @@ cost :: EClass -> Int
 cost (Class _ _ (Choice n _)) = n
 
 price :: ENode -> Choice Expr
+price (Atom x@(RunKernel args (LWorker _ _ _))) = Choice (2 + length args) x
 price (Atom x) = Choice 1 x
 price (Alias (Class _ _ best)) = best
 price (Apply f x) = Choice (cost f + cost x + charge (extract f)) (App (extract f) (extract x))
@@ -207,6 +208,17 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     specialize _ _ = []
     templates = indexNames (concatMap template binds)
     folds = indexNames [(n,order) | Bind n fun <- binds,Just order <- [strictFold n fun]]
+    stream = producerFold types binds expand
+    -- Unlike general inlining, stream substitution only receives fresh
+    -- variables. A staged value may therefore be used more than once.
+    expand (Var op) xs | op `elem` ["+","-","*"] && length xs == 2 = Just (foldl App (Var op) xs)
+    expand (Var n) xs = findName n templates >>= instantiate xs
+    expand (Lam p e@(App _ _)) xs = expand (Lam p (Match [Var p] [Clause [PVar p] (Body e)])) xs
+    expand fn@(Lam _ _) xs = case template (Bind "" fn) of
+      [(_,t)] -> instantiate xs t
+      _ -> Nothing
+    expand _ _ = Nothing
+    instantiate xs (ps,body,_) = if length xs == length ps then Just (replace (zip ps xs) body) else Nothing
     constructors = indexNames [(n,c) | c@(ConInfo n _ _ _) <- cons]
     reducers = indexNames [(n,step) | b <- binds,(n,step) <- listReducer b,
       Just (Scheme [] (TFun (TList (TCon "Int")) (TFun (TCon "Int") (TCon "Int")))) <- [findName n types]]
@@ -309,10 +321,14 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       Nothing -> []
       Just (i,j,k) ->
         let args = [a,b,c]
-        in case args !! k of
-          App (App (Var op) transform) input | op == "filter" || op == "map" ->
-            [call4 (if op == "filter" then "\0foldFilter" else "\0foldMap") (args !! i) (args !! j) transform input]
-          _ -> []
+            step = args !! i
+            seed = args !! j
+            source = args !! k
+            boxed = case source of
+              App (App (Var op) transform) input | op == "filter" || op == "map" ->
+                [call4 (if op == "filter" then "\0foldFilter" else "\0foldMap") step seed transform input]
+              _ -> []
+        in [loop | Just loop <- [stream step seed source]] ++ boxed
     fuse env (App (Var f) xs) seed =
       [rangeUse view skip step [seed] | Just step <- [findName f reducers],(view,skip) <- range env xs]
     fuse env (Var fold) arg | fold == "head" || lookup fold prelude == Just "last" =

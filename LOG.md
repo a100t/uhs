@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,099,789-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,157,182-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 161 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 162 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,30 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Unboxed fold accumulators and Integer ranges
+### Recursive list producers feeding strict folds
+
+`Fusion.producerFold` offers a scalar alternative for a directly consumed
+recursive Int list. It threads an accumulator through the producer's stops,
+skips and yields, with up to four map/filter stages. The worker check requires
+total scalar transitions and verifies the demand order of nonliteral inputs
+before unboxing them. Shared lists retain the normal entry. `ProducerFold`
+checks reversed input order, skipped errors, sharing and multi-stage use.
+
+With `test/throughput.py` seed 81359, seven samples and the same GCC -O2
+runtime, all 21 programs matched GHC on three inputs. The three list cases
+fell from 292,832 to 32 managed cells each. Median times in ms including
+startup were 57.64/55.69/79.30 at `c929355`, 11.52/14.50/12.05 here and
+54.19/50.14/56.44 with GHC 9.8.4 -O2. UHS had lower medians on all 21;
+the other 18 allocation counts were unchanged.
+
+All 21 split-runtime stress/workload programs matched GHC. UHS ran faster
+on 17 five-run medians. GHC won on edit distance, merge sort, segments and
+threshold. `Windowed` at `z` fell from 1,110,131 cells / 27,351,648 bytes
+to 55 / 1,280. Its median was 14.4 ms vs 51.9 ms for GHC. The one-time
+runtime build is excluded. The compiler grew to 4,759,040 bytes and 11,559
+Haskell lines. Self-emission took 65.68 s / 577.8 MiB peak working set.
+
+### Unboxed fold accumulators and Integer ranges (`c929355`)
 
 Fused map/filter folds can select a closed binary Int worker once, on the
 first accepted item. `Worker.foldOrder` requires a call-free, total step

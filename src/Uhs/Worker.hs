@@ -1,5 +1,5 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, workerPlan, predicatePlan, callbackPlan, arithmeticLambda, workerRefs, scalarLeaf, entryOrder, foldOrder, selectExact, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, workerPlan, predicatePlan, callbackPlan, arithmeticLambda, workerRefs, scalarLeaf, entryOrder, foldOrder, streamWorker, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
 import Uhs.Index
@@ -36,11 +36,14 @@ entryOrder :: Int -> IntBody -> Maybe [Int]
 entryOrder arity body = case [i | i <- [1..arity],not (i `elem` prefix)] of
   _:_:_ -> Nothing
   rest -> Just (prefix ++ rest)
+  where prefix = entryPrefix body
+
+entryPrefix :: IntBody -> [Int]
+entryPrefix body = unique (case body of
+  KReturn x -> visit x []
+  KIf _ x y _ _ -> visit x (visit y [])
+  KLet _ _ _ -> [])
   where
-    prefix = unique (case body of
-      KReturn x -> visit x []
-      KIf _ x y _ _ -> visit x (visit y [])
-      KLet _ _ _ -> [])
     visit (KSlot i) more = i:more
     visit (KLit _) more = more
     visit (KBin _ x y) more = visit x (visit y more)
@@ -59,6 +62,20 @@ foldOrder w | null (workerRefs w) && defined [] w && demanded w 1 && demanded w 
     Just [2,1] -> Just True
     _ -> Nothing
 foldOrder _ = Nothing
+
+-- Even a terminating fold may ignore part of the initial state. Every
+-- nonliteral input must occur in the first unconditional demand prefix,
+-- in the same order in which the generated entry loads it. From then on
+-- the state transitions are total scalar terms.
+streamWorker :: String -> [String] -> [Expr] -> Expr -> Maybe Expr
+streamWorker name args actual body = do
+  (_,w) <- workerPlan Vacant name args body
+  let n = length args
+      loads = maybe [1..n] id (entryOrder n w)
+      dynamic i = case actual !! (i-1) of { Lit (LInt _) -> False; _ -> True }
+      safe = length actual == n && filter dynamic loads == filter dynamic (entryPrefix w)
+  if scalarLeaf w && safe && "" `elem` workerRefs w
+    then Just (RunKernel actual (LWorker False w Nothing)) else Nothing
 
 -- If an argument is only conditionally demanded, specialize the loop only
 -- for inputs that are already values. Every transition must then be total:
