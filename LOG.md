@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 5,996,344-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,050,527-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 156 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 157 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,32 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Worker entry evaluation order
+### Runtime-selected arithmetic functions
+
+`Worker.callbackPlan` handles monomorphic tail loops that carry Int
+functions of one to four arguments. The entry inspects the function tags
+without forcing them and accepts at most 64 closed, total scalar entries
+from the live module. The loop can change the order of those functions.
+Thunks, partial applications, captures and unknown targets use ordinary
+application. `RuntimeFunctions` checks mixed arities, lazy and throwing
+callbacks, partial applications, overflow and the fallback paths.
+
+With `test/throughput.py --seed 27867 --samples 7` and the same -O2 runtime,
+all 21 programs agreed on three inputs. The three runtime callback medians
+changed from 139/152/118 ms at `d617621` to 20/30/15 ms (GHC: 77/76/67 ms).
+Cells went from 805,760/536,693/101 to 39/39/20. Executables grew by 2,560
+bytes each. The list programs still lost to GHC (96–119 vs 57–65 ms).
+
+All 18 programs in the split-runtime stress run matched GHC -O2. `Transforms`
+fell from 1,952,443 cells to 29. UHS ran faster on 14 of 18 five-run medians,
+including the eight local stress inputs. GHC was faster on edit distance,
+merge sort, packets and threshold. The separate runtime excludes its one-time
+build. In a separate **standalone** run UHS compiled all six selected cases
+more slowly and ran faster only on `Transforms`. Input 8 took 3.09 vs 1.21 s
+standalone, compared with 1.18 vs 1.26 s split; the GCC flags differ. Compiler
+size was 4,682,752 bytes; self-emission took 63.92 s and 572.3 MiB peak.
+
+### Worker entry evaluation order (`d617621`)
 
 `WorkerOrder` exposed a difference between UHS modes: the optimized entry
 forced slot 1 first even when the first pattern tested slot 2. `entryOrder`

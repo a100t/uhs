@@ -91,6 +91,7 @@ emitModule mainName (LModule closures _ constructors) =
             , infos
             , concat [workerSignature lbl (length params) ++ ";\n"
                      | (lbl,LClosure _ _ _ params (LWorker _ _ _)) <- functions]
+            , callbackTable functions
             , concat codes
             , invoke
             , "void uhs_scan_frames(UhsRT *rt, void (*visit)(W *)) {"
@@ -120,6 +121,7 @@ reachable env mainName = visit Vacant [mainName]
       LLit _ -> []
       LWorker predicate w fallback -> (if predicate then ["True","False"] else []) ++
         filter (/="") (workerRefs w) ++ maybe [] symbols fallback
+      LDynamic _ _ fallback -> symbols fallback
       LChecked _ fallback -> symbols fallback
       LKernel _ _ -> []
       LForeign _ _ _ -> []
@@ -276,8 +278,36 @@ emitClosure _ (lbl,LClosure _ LFun [] params (LKernel kinds code)) =
       body = concatMap load kinds ++ "for (;;) {\n" ++ code ++ "}\n"
   in Right (makeEntry lbl 0 count (count+1) 0 body)
 emitClosure env (lbl,LClosure _ LFun caps params (LWorker predicate body fallback)) =
-  emitWorker env lbl caps params predicate body fallback
+  emitWorker env lbl caps params [] predicate body fallback
+emitClosure env (lbl,LClosure _ LFun [] params (LDynamic slots body fallback)) =
+  emitWorker env lbl [] params slots False body (Just fallback)
 emitClosure env closure = emitClosureWithBindings env closure
+
+-- Only exact, closed, nonrecursive machine entries can enter an indirect
+-- loop. Keep generated IDs as integers; no casts between data and function
+-- pointers. A missing target simply leaves the call on the lazy path.
+callbackTable :: [(Int,LClosure)] -> String
+callbackTable functions = if null arities then "" else unlines
+  [ "static unsigned scalar_id(W fn, unsigned arity) {"
+  , "  for (unsigned i=0; i<8 && fn && UHS_ISPTR(fn); ++i) {"
+  , "    UhsInfo *p=uhs_info_at((W *)fn);"
+  , "    if (p->tag==TAG_IND) { fn=((W *)fn)[1]; continue; }"
+  , "    if (p->tag!=TAG_FUN || p->arity!=arity) return 0;"
+  , "    switch (p->entry) {"
+  , concat ["    case " ++ show label ++ ": return " ++ show label ++ ";\n" | (label,_) <- targets]
+  , "    } break;"
+  , "  } return 0;\n}"
+  , concatMap dispatch arities ]
+  where
+    requested = [k | (_,LClosure _ _ _ _ (LDynamic slots _ _)) <- functions,(_,k) <- slots]
+    arities = [n | n <- [1..4],n `elem` requested]
+    targets = take 64 [(lbl,length ps) | (lbl,LClosure _ LFun [] ps (LWorker False w _)) <- functions,
+                        length ps `elem` arities,null (workerRefs w)]
+    dispatch n = "static uint64_t scalar" ++ show n ++ "(UhsRT *rt,uint64_t id" ++
+      concat [",uint64_t x" ++ show i | i <- [1..n]] ++ ") {\n  switch(id) {\n" ++
+      concat ["  case " ++ show lbl ++ ": return k" ++ show lbl ++ "(rt" ++
+        concat [",x" ++ show i | i <- [1..n]] ++ ");\n" | (lbl,k) <- targets,k == n] ++
+      "  default: uhs_die(\"invalid scalar callback\"); return 0;\n  }\n}\n"
 
 -- Keep the regular entry ABI for higher-order uses and partial application.
 -- Force each argument in a separate statement: evaluation of one can move
@@ -286,8 +316,8 @@ workerSignature :: Int -> Int -> String
 workerSignature lbl n = "static uint64_t k" ++ show lbl ++ "(UhsRT *rt"
   ++ concat [",uint64_t x" ++ show i | i <- [1..n]] ++ ")"
 
-emitWorker :: ModEnv -> Int -> [String] -> [String] -> Bool -> IntBody -> Maybe LExpr -> Either String String
-emitWorker env lbl caps params predicate body fallback = case runPass (workerCode reduction body) (ES (1 + slots body) 1 (closureTable env)) of
+emitWorker :: ModEnv -> Int -> [String] -> [String] -> [(Int,Int)] -> Bool -> IntBody -> Maybe LExpr -> Either String String
+emitWorker env lbl caps params callbacks predicate body fallback = case runPass (workerCode reduction body) (ES (1 + slots body) 1 (closureTable env)) of
   Left err -> Left err
   Right (code, ES count labels _) ->
     let vars = [1..n]
@@ -307,7 +337,8 @@ emitWorker env lbl caps params predicate body fallback = case runPass (workerCod
           ]
         order = maybe vars id (entryOrder n body)
         input i = temp (length caps + i)
-        load = concat ["uint64_t a" ++ show i ++ " = uhs_force_bits(rt," ++ input i ++ ");\n" | i <- order]
+        load = concat ["uint64_t a" ++ show i ++ " = uhs_force_bits(rt," ++ input i ++ ");\n" |
+                       i <- order,not (i `elem` map fst callbacks)]
         call = "k" ++ show lbl ++ "(rt" ++ concat [",a" ++ show i | i <- vars] ++ ")"
         con key = case findName key (constructorTable env) of
           Just (i,_) -> "(W)&" ++ dataNodeName i
@@ -322,8 +353,12 @@ emitWorker env lbl caps params predicate body fallback = case runPass (workerCod
         -- A tail jump can retry the test after a lazy first iteration.
         let bindings = zip (caps ++ params) [1..]
         ((slow,result), ES slots _ _) <- runPass (emitIn True env bindings lazy) (ES (length bindings+1) 0 (closureTable env))
-        let ready = concat ["uhs_ready_int(" ++ input i ++ ") && " | i <- vars]
-            fast = "recur: ;\nif (" ++ ready ++ "1) {\n" ++ entry ++ "UHS_RETURN(0);\n}\n"
+        let targets = concat ["unsigned a" ++ show i ++ " = scalar_id(" ++ input i ++ "," ++ show k ++ ");\n" |
+                              (i,k) <- callbacks]
+            ready i = case lookup i callbacks of
+              Just _ -> "a" ++ show i ++ " && "
+              Nothing -> "uhs_ready_int(" ++ input i ++ ") && "
+            fast = "recur: ;\n" ++ targets ++ "if (" ++ concatMap ready vars ++ "1) {\n" ++ entry ++ "UHS_RETURN(0);\n}\n"
         Right (worker ++ makeEntry lbl (length caps) n slots result (fast ++ slow))
   where
     n = length params
@@ -408,6 +443,11 @@ workerValue :: IntTerm -> EM (String,String)
 workerValue term = case term of
   KSlot i -> pure ("",workerSlot i)
   KLit n -> pure ("","((uint64_t)(" ++ cIntLiteral n ++ "))")
+  KApply i args -> do
+    values <- mapM workerValue args
+    if all (null . fst) values then
+      pure ("","scalar" ++ show (length args) ++ "(rt," ++ workerSlot i ++ concat [',':x | (_,x) <- values] ++ ")")
+      else abort "backend: non-scalar callback argument"
   KDirect name args -> do
     cs <- inspect (\(ES _ _ entries) -> entries)
     values <- mapM workerValue args
@@ -627,6 +667,7 @@ emitIn tail env bindings expr = case expr of
     code <- arguments env bindings args
     pure (code ++ "  UHS_RECUR(" ++ show first ++ "," ++ show (length args) ++ ");\n",0)
   LWorker _ _ _ -> abort "backend: nested scalar worker"
+  LDynamic _ _ _ -> abort "backend: nested callback worker"
   LChecked _ _ -> abort "backend: nested checked worker"
   LKernel _ _ -> abort "backend: nested scalar kernel"
   LForeign _ _ _ -> abort "backend: nested foreign entry"

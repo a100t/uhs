@@ -1,10 +1,11 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, workerPlan, predicatePlan, workerRefs, scalarLeaf, entryOrder, selectExact, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, workerPlan, predicatePlan, callbackPlan, arithmeticLambda, workerRefs, scalarLeaf, entryOrder, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
 import Uhs.Index
+import Uhs.Type (Scheme(..),Type(..),intFunctionArity)
 
-data Target = Target String Int (Names Int) Bool
+data Target = Target String Int (Names Int) Bool [(Int,Int)]
 
 -- The empty name denotes a self-call. References to other workers must
 -- keep their unboxed entries reachable even with no remaining boxed uses.
@@ -16,6 +17,7 @@ workerRefs (KIf _ x y t f) = refs x ++ refs y ++ workerRefs t ++ workerRefs f
 refs :: IntTerm -> [String]
 refs (KCall xs) = "" : concatMap refs xs
 refs (KDirect n xs) = n : concatMap refs xs
+refs (KApply _ xs) = concatMap refs xs
 refs (KBin _ x y) = refs x ++ refs y
 refs (KSelect _ x y t f) = concatMap refs [x,y,t,f]
 refs _ = []
@@ -51,18 +53,56 @@ entryOrder arity body = case [i | i <- [1..arity],not (i `elem` prefix)] of
 -- for inputs that are already values. Every transition must then be total:
 -- no suspended calls except the tail transfer itself.
 workerPlan :: Names Int -> String -> [String] -> Expr -> Maybe (Bool,IntBody)
-workerPlan known name params expr = case workerBody (Target name (length params) known False) params expr of
+workerPlan known name params expr = case workerBody (Target name (length params) known False []) params expr of
   Right body | not (defined [] body) -> Nothing
              | all (demanded body) [1..length params] -> Just (True,body)
              | "" `elem` workerRefs body && scalarLeaf body -> Just (False,body)
   _ -> Nothing
+
+-- Anonymous lambdas lack a named scheme. A tree of machine primitives
+-- fixes all used operands to Int; require every parameter and no free
+-- values. Preserve the original entry for lazy operands and deep updates.
+arithmeticLambda :: String -> [String] -> Expr -> Maybe Entry
+arithmeticLambda name ps body | length ps <= 4 = case selectWorker name ps body of
+  Just w@(KReturn x@(KBin _ _ _)) | machine x -> Just (Guarded False w)
+  _ -> Nothing
+  where
+    machine (KSlot _) = True
+    machine (KLit _) = True
+    machine (KBin op a b) = op `elem` ["+","-","*","div","mod","quot","rem"] && machine a && machine b
+    machine _ = False
+arithmeticLambda _ _ _ = Nothing
+
+-- The loop guard checks each function slot against the emitted module's
+-- closed, total scalar entries. The loop carries only integer IDs and can
+-- permute same-arity functions, never replace one by a computed closure.
+callbackPlan :: Scheme -> String -> [String] -> Expr -> Maybe Entry
+callbackPlan (Scheme [] ty) name ps body = do
+  slots <- signature 1 ty
+  let transfer (i,x) = case lookup i slots of
+        Just k -> case x of { KSlot j -> lookup j slots == Just k; _ -> False }
+        Nothing -> noSelf x
+      safe (KReturn (KCall xs)) = all transfer (zip [1..] xs)
+      safe (KReturn x) = noSelf x
+      safe (KLet _ x rest) = noSelf x && safe rest
+      safe (KIf _ a b t f) = noSelf a && noSelf b && safe t && safe f
+  if null slots then Nothing else case workerBody (Target name (length ps) Vacant False slots) ps body of
+    Right w | safe w && defined [] w && "" `elem` workerRefs w -> Just (Dynamic slots w)
+    _ -> Nothing
+  where
+    signature i (TFun (TCon "Int") t) = signature (i+1) t
+    signature i (TFun f t) | k > 0 && k <= 4 = fmap ((i,k):) (signature (i+1) t)
+      where k = intFunctionArity (Scheme [] f)
+    signature i (TCon "Int") | i == length ps + 1 = Just []
+    signature _ _ = Nothing
+callbackPlan _ _ _ _ = Nothing
 
 -- A guarded predicate starts only on evaluated arguments. Its local
 -- arithmetic may be speculative, but a call or division with no nonzero
 -- proof must be demanded before any branch can bypass it. The next
 -- iteration's arguments must themselves be total and free of calls.
 predicatePlan :: Names Int -> String -> [String] -> Expr -> Maybe Entry
-predicatePlan known name params expr = case workerBody (Target name (length params) known True) params expr of
+predicatePlan known name params expr = case workerBody (Target name (length params) known True []) params expr of
   Right body | not (safe body) -> Nothing
              | scalarLeaf body && strict body && defined [] body &&
                all (demanded body) [1..length params] -> Just (Replace (LWorker True body Nothing))
@@ -115,6 +155,7 @@ branch check facts op x y yes no = case (x,y) of
 valid :: [Int] -> IntTerm -> Bool
 valid facts (KCall xs) = all (valid facts) xs
 valid facts (KDirect _ xs) = all (valid facts) xs
+valid facts (KApply _ xs) = all (valid facts) xs
 valid facts (KSelect op a b t f) = valid facts a && valid facts b && branch valid facts op a b t f
 valid facts (KBin op a b) = valid facts a && valid facts b &&
   (op `elem` ["+","-","*","min","max"] || case b of
@@ -171,6 +212,7 @@ demanded body i = case body of
       KBin _ a b -> uses a || uses b
       KCall args -> any uses args
       KDirect _ args -> any uses args
+      KApply j args -> i == j || any uses args
       KSelect _ a b t f -> uses a || uses b || (uses t && uses f)
 
 workerBody :: Target -> [String] -> Expr -> Either () IntBody
@@ -233,7 +275,7 @@ selection (KIf op x y (KReturn t) (KReturn f)) | all noSelf [x,y,t,f] = Right (K
 selection _ = Left ()
 
 lowerBody :: Target -> [(String,Int)] -> Expr -> Either () IntBody
-lowerBody target@(Target _ _ _ predicate) env expr = case expr of
+lowerBody target@(Target _ _ _ predicate _) env expr = case expr of
   Var "True" | predicate -> yes
   Var "False" | predicate -> no
   App (App (Var "&&") a) b | predicate -> lowerTest target env a (lowerBody target env b) no
@@ -261,7 +303,7 @@ lowerBody target@(Target _ _ _ predicate) env expr = case expr of
         then pure (KLet slot value body) else Left ()
 
 lowerTerm :: Target -> [(String,Int)] -> Expr -> Either () IntTerm
-lowerTerm target@(Target self arity known _) env = term
+lowerTerm target@(Target self arity known _ callbacks) env = term
   where
     term (Lit (LInt n)) = Right (KLit n)
     term (Var name) = case lookup name env of
@@ -279,6 +321,8 @@ lowerTerm target@(Target self arity known _) env = term
     term e = call e []
     call (App f a) args = call f (a:args)
     call (Var name) args | name == self && length args == arity = fmap KCall (mapM term args)
+    call (Var name) args | not (null callbacks), Just i <- lookup name env,
+        lookup i callbacks == Just (length args) = fmap (KApply i) (mapM term args)
     call (Var name) args | Just n <- findName name known, n == length args = do
       xs <- mapM term args
       if all noSelf xs then Right (KDirect name xs) else Left ()

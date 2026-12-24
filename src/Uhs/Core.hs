@@ -102,7 +102,7 @@ data LClosure = LClosure String LKind [String] [String] LExpr
 
 data LKind = LFun | LThunk
 
-data Entry = Replace LExpr | Checked IntBody | Guarded Bool IntBody
+data Entry = Replace LExpr | Checked IntBody | Guarded Bool IntBody | Dynamic [(Int,Int)] IntBody
 
 data LExpr
   = LVar String
@@ -118,6 +118,7 @@ data LExpr
   | LScalar [String] IntTerm -- demanded, straight-line integer expression
   | LMatch [LExpr] [LClause]
   | LWorker Bool IntBody (Maybe LExpr) -- Bool result flag, optional lazy fallback
+  | LDynamic [(Int,Int)] IntBody LExpr -- slot/arity pairs and lazy fallback
   | LChecked IntBody LExpr
   | LKernel [(Int,Bool)] String -- zero-based argument slots in demand order, True for Double
   | LForeign String [NativeType] NativeType
@@ -128,6 +129,7 @@ data NativeType = NativeInt | NativeDouble | NativeString | NativeUnit
 -- the first slots are parameters. Only the entry/exit touches boxed values.
 data IntTerm = KSlot Int | KLit Int | KBin String IntTerm IntTerm | KCall [IntTerm]
              | KDirect String [IntTerm]
+             | KApply Int [IntTerm] -- checked closed scalar callback slot
              | KSelect String IntTerm IntTerm IntTerm IntTerm
 data IntBody = KReturn IntTerm | KLet Int IntTerm IntBody
              | KIf String IntTerm IntTerm IntBody IntBody
@@ -618,6 +620,7 @@ convertTopBind select (Bind name expr) = case expr of
       Just (Replace worker) -> pure worker
       Just (Checked worker) -> fmap (LChecked worker) (convertExpr params body)
       Just (Guarded predicate worker) -> fmap (LWorker predicate worker . Just) (convertExpr params body)
+      Just (Dynamic slots worker) -> fmap (LDynamic slots worker) (convertExpr params body)
     addFunction name name [] params body'
   _ -> do
     body' <- convertExpr [] expr
@@ -649,6 +652,7 @@ addFunction name label captured params body = do
     loop (LStrict n x e) = LStrict n x (loop e)
     loop (LChecked w e) = LChecked w (loop e)
     loop (LWorker p w (Just e)) = LWorker p w (Just (loop e))
+    loop (LDynamic slots w e) = LDynamic slots w (loop e)
     loop e = e
     clause (LClause ps (LBody e)) = LClause ps (LBody (loop e))
     clause (LClause ps (LGuards gs)) = LClause ps (LGuards [(g,loop e) | (g,e) <- gs])
@@ -703,7 +707,11 @@ convertExpr available expr = case expr of
         (params, body) = lambdaSpine expr
     name <- freshClosureName
     body' <- convertExpr (params ++ captured) body
-    addClosure (LClosure name LFun captured params body')
+    select <- inspect (\(CState _ _ _ s) -> s)
+    let entry = case if null captured then select name params body else Nothing of
+          Just (Guarded False w) -> LWorker False w (Just body')
+          _ -> body'
+    addClosure (LClosure name LFun captured params entry)
     pure (LMakeClosure name captured)
   Let binds body -> do
     demand <- getDemand

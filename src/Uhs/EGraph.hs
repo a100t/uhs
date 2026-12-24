@@ -10,7 +10,7 @@ import Uhs.Index
 import Uhs.Kernel (kernelPlans)
 import Uhs.Static (versions)
 import Uhs.Type (TypeInfo(..), Scheme(..), Type(..), intFunctionArity)
-import Uhs.Worker (selectWorker, workerPlan, predicatePlan, scalarLeaf, entryOrder, selectExact, affineLoop, quadratic)
+import Uhs.Worker (selectWorker, workerPlan, predicatePlan, callbackPlan, arithmeticLambda, scalarLeaf, entryOrder, selectExact, affineLoop, quadratic)
 
 -- All rule families share the same extractor. Cost is in relative units,
 -- with stable ties so a neutral expansion never displaces the input.
@@ -39,6 +39,7 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
     -- Guarded tests may call a self-contained reduction as well. These
     -- entries cannot call out to the caller or introduce a native cycle.
     tests = indexNames [(n,k) | (n,k,_,_) <- standalone]
+    select n args body | take 8 n == "\0closure" = arithmeticLambda n args body
     select n args body = case candidate of
       Just (Replace (LWorker p w Nothing)) | Nothing <- entryOrder (length args) w -> Just (Guarded p w)
       _ -> candidate
@@ -62,6 +63,7 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
             [Choice 6 (Just (Replace (LWorker False w Nothing))) | (True,w) <- workers] ++
             [Choice 10 (Just (Guarded False w)) | (False,w) <- workers] ++
             [Choice 7 (Just entry) | Just s <- [sig],sameType s predicate,Just entry <- [predicatePlan tests n args body]] ++
+            [Choice 15 (Just entry) | arity == 0,Just s <- [sig],Just entry <- [callbackPlan s n args body]] ++
             [Choice 1 (Just (Replace e)) | arity == 2,(True,w) <- workers,Just e <- [affineLoop w]] ++
             [Choice 3 (Just (Replace e)) | arity == 1,Just source <- [findName n originals],Just e <- [fused source]] ++
             [Choice 12 (Just (Checked w)) | Just s <- [sig],sameType s exact,Just w <- [selectExact n args body]]
