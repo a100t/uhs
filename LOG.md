@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,048,318-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,066,889-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 158 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 159 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,30 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Lazy list reservations
+### Strict consumers of mapped and filtered lists
+
+`Fusion.strictFold` proves the step, seed and spine roles from equations or
+a case expression, allowing different argument orders. `EGraph` can choose
+to send the input directly to the reducer. The runtime delays mapped items,
+does not evaluate the seed on skipped items and forces each step result
+before observing the next cell. `FoldInputs` checks these properties and
+fallbacks for lazy and reversed steps. Rebuild `uhs-rt.o` for the new calls.
+
+`test/throughput.py` seed 37519, seven samples, same GCC -O2 runtime:
+the three list programs fell from 676–683k to 397–400k managed cells and
+88/114/94 ms at `095f722` to 82/83/64 ms. GHC 9.8.4 -O2 took 51/47/49 ms.
+All 21 programs matched on three inputs. The other 18 ran faster than GHC
+in this sample, which includes process startup.
+
+The five-sample split-runtime stress run matched all 20 outputs, with 15
+lower UHS medians. GHC ran edit distance, merge sort, segments, selection
+and threshold faster. `Selection` used 303,500 cells / 6,457,056 bytes vs
+478,695 / 10,661,736 before fusion. Input 8 was close (1.138 vs 1.235 s)
+and has gone both ways. The one-time runtime build is excluded. Compiler:
+4,695,040 bytes; self-emission: 59.55 s / 570.9 MiB peak; 11,392 Haskell
+lines under `src`.
+
+### Lazy list reservations (`095f722`)
 
 Map, filter and append share a spine step. They and enumerations reserve
 the cons and delayed fields together. Each node has its own header so

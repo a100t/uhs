@@ -1,7 +1,7 @@
 -- Specialize closed scalar loops before closure conversion. Only expressions
 -- proven total on machine integers are admitted inside the loop. The outer
 -- argument must be demanded even on the first (possibly empty) iteration.
-module Uhs.Fusion (fuseLoops, treeRules, rangeMap, listReducer, rangeUse) where
+module Uhs.Fusion (fuseLoops, treeRules, rangeMap, listReducer, rangeUse, strictFold) where
 
 import Uhs.Core
 import Uhs.Index
@@ -74,17 +74,29 @@ treeRules sigs (CoreModule bs cons) =
       where get n = maybe (Var n) id (lookup n (locals bs))
     strictResult e = e
 
--- Recognize the algebra, not a particular library function. The update
--- must be shared, forced, and used as the next accumulator in that order.
-strictFold :: String -> Expr -> Bool
-strictFold name e = case equations e of
-  [Clause [p,PVar z,PCon "[]" []] (Body (Var r)),
-   Clause [PVar f,PVar a,PCon ":" [PVar x,PVar xs]]
+-- Return the step, seed and list positions. The empty case must return
+-- the seed unchanged. Each update must be shared, forced and then passed
+-- to the recursive call, preserving the function and advancing one cell.
+strictFold :: String -> Expr -> Maybe (Int,Int,Int)
+strictFold name e = case rows of
+  [Clause nil (Body (Var r)),Clause cons
     (Body (Let [Bind v (App (App (Var g) (Var b)) (Var h))]
-      (App (App (Var "seq") (Var w)) (App (App (App (Var k) (Var u)) (Var t)) (Var ys)))))] ->
-    lazy p && z == r && f == g && a == b && x == h && v == w && k == name && f == u && v == t && xs == ys
-  _ -> False
+      (App (App (Var "seq") (Var w)) (App (App (App (Var k) (Var u)) (Var t)) (Var ys)))))]
+      | name == k && v == w && length nil == 3 && length cons == 3 ->
+        let args = zip [0..] (zip (zip nil cons) [u,t,ys])
+        in case ([i | (i,((p,PVar f),x)) <- args,lazy p,f == g,x == f],
+                 [i | (i,((PVar z,PVar a),x)) <- args,z == r,a == b,x == v],
+                 [i | (i,((PCon "[]" [],PCon ":" [PVar y,PVar xs]),x)) <- args,y == h,x == xs]) of
+          ([i],[j],[l]) | i /= j -> Just (i,j,l)
+          _ -> Nothing
+  _ -> Nothing
   where
+    rows = case equations e of
+      [Clause ps (Body (Match [Var list] cs))] | all lazy ps, list `elem` [n | PVar n <- ps],
+        length cs == 2 -> [Clause (map (replace list p) ps) rhs | Clause [p] rhs <- cs]
+      cs -> cs
+    replace list p (PVar n) | n == list = p
+    replace _ _ q = q
     lazy (PVar _) = True
     lazy PWild = True
     lazy _ = False
@@ -232,7 +244,7 @@ stream arg env expression = case expression of
 fuseLoops :: CoreModule -> Expr -> Maybe LExpr
 fuseLoops (CoreModule binds _) = select
   where
-    folds = [n | Bind n e <- binds,strictFold n e]
+    folds = [n | Bind n e <- binds,strictFold n e == Just (0,1,2)]
     select (Match [_] [Clause [PVar input] (Body body)]) =
       let (defs,call) = case body of { Let bs e -> (locals bs,e); _ -> ([],body) }
       in case plan input defs call of

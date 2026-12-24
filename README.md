@@ -47,8 +47,10 @@ known functions and concrete instances. `Worker.hs` checks when integer
 functions can pass unboxed values directly to each other. Some loops can
 also check the identity of a runtime-selected callback and use its scalar
 entry. `Kernel.hs` handles explicit strict loops, and `Fusion.hs` checks
-when a producer and consumer can share a loop. The graph selects
-among these alternatives before closure conversion and C emission.
+when a producer and consumer can share a loop. For example, a strict fold
+over `filter` can skip rejected elements without building a second list.
+The graph selects among these alternatives before closure conversion and
+C emission.
 
 Three rules explain much of the code:
 

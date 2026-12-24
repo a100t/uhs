@@ -5,7 +5,7 @@ module Uhs.EGraph (optimizeModule) where
 import Uhs.Core
 import Uhs.Demand (demands)
 import Uhs.Ast (HsDecl)
-import Uhs.Fusion (fuseLoops, treeRules, rangeMap, rangeUse, listReducer)
+import Uhs.Fusion (fuseLoops, treeRules, rangeMap, rangeUse, listReducer, strictFold)
 import Uhs.Index
 import Uhs.Kernel (kernelPlans)
 import Uhs.Static (versions)
@@ -206,6 +206,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       _ -> []
     specialize _ _ = []
     templates = indexNames (concatMap template binds)
+    folds = indexNames [(n,order) | Bind n fun <- binds,Just order <- [strictFold n fun]]
     constructors = indexNames [(n,c) | c@(ConInfo n _ _ _) <- cons]
     reducers = indexNames [(n,step) | b <- binds,(n,step) <- listReducer b,
       Just (Scheme [] (TFun (TList (TCon "Int")) (TFun (TCon "Int") (TCon "Int")))) <- [findName n types]]
@@ -302,6 +303,16 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       let (c,g1) = build env fuel e g
           (cs,g2) = alternatives env fuel es g1
       in (c:cs,g2)
+    -- Only an unshared application spine is consumed here. The source,
+    -- callback and seed still pass through ordinary lazy argument lowering.
+    fuse _ (App (App (Var f) a) b) c = case findName f folds of
+      Nothing -> []
+      Just (i,j,k) ->
+        let args = [a,b,c]
+        in case args !! k of
+          App (App (Var op) transform) input | op == "filter" || op == "map" ->
+            [call4 (if op == "filter" then "\0foldFilter" else "\0foldMap") (args !! i) (args !! j) transform input]
+          _ -> []
     fuse env (App (Var f) xs) seed =
       [rangeUse view skip step [seed] | Just step <- [findName f reducers],(view,skip) <- range env xs]
     fuse env (Var fold) arg | fold == "head" || lookup fold prelude == Just "last" =

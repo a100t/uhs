@@ -546,6 +546,7 @@ enum {
   L_ENUMFROM, L_ENUMFROMTO, L_ENUMFROMTHEN, L_ENUMFROMTHENTO,
   L_RANGE_LENGTH, L_SUM_RANGE, L_SUM_MAP_RANGE,
   L_COUNT_IF, L_FLAT_COUNT, L_FLAT_LENGTH, L_LAST_TAKE,
+  L_FOLD_FILTER, L_FOLD_MAP,
 
   L_H_APPEND = 200, L_H_APPLY, L_H_MAP, L_H_FILTER, L_H_CONCAT,
   L_H_CONCATMAP, L_H_FOLDR, L_H_ENUMFROM, L_H_ENUMFROMTO,
@@ -663,6 +664,8 @@ UHS_STATIC_FUN(countIf, L_COUNT_IF, 2, "countIf");
 UHS_STATIC_FUN(flatCount, L_FLAT_COUNT, 3, "flatCount");
 UHS_STATIC_FUN(flatLength, L_FLAT_LENGTH, 2, "flatLength");
 UHS_STATIC_FUN(lastTake, L_LAST_TAKE, 2, "lastTake");
+UHS_STATIC_FUN(foldFilter, L_FOLD_FILTER, 4, "foldFilter");
+UHS_STATIC_FUN(foldMap, L_FOLD_MAP, 4, "foldMap");
 UHS_STATIC_FUN(numAdd,L_NADD,2,"num+");
 UHS_STATIC_FUN(numSub,L_NSUB,2,"num-");
 UHS_STATIC_FUN(numMul,L_NMUL,2,"num*");
@@ -2052,6 +2055,31 @@ static W uhs_b_andor(UhsRT *rt, W xs, int is_and) {
   return result;
 }
 
+/* A strict update need not demand either operand. Keep the mapped item
+   delayed and the initial seed untouched until the step itself needs it.
+   A failed filter does not run the step. Neither case enters the next
+   input until the current update has finished. */
+static W uhs_fold_input(UhsRT *rt, W *argv, int filter) {
+  W s[] = {argv[0],argv[1],argv[2],argv[3],0};
+  UhsFrame frame = {rt->frames,s,5};
+  rt->frames = &frame;
+  if (argv == rt->ar) rt->ar[3] = 0;
+  for (;;) {
+    int tag = uhs_match_tag(rt,&s[3]);
+    if (tag == 3) break;
+    if (tag != 2) uhs_die("fold: expected list");
+    s[4] = ((W *)s[3])[1];
+    s[3] = ((W *)s[3])[2];
+    if (filter) {
+      if (!uhs_expect_bool(rt,uhs_apply(rt,s[2],s[4]))) continue;
+    } else s[4] = uhs_defer(rt,s[2],s[4],0);
+    rt->ar[0] = s[1]; rt->ar[1] = s[4];
+    s[1] = uhs_eval(rt,uhs_apply_many(rt,s[0],2,0));
+  }
+  rt->frames = frame.next;
+  return s[1];
+}
+
 /* Stream a flat map and/or filter into a counter. Only the predicate may
    force elements. Keep cursors in the frame across user calls and GC. */
 static W uhs_count(UhsRT *rt, W pred, W mapper, W xs) {
@@ -3397,6 +3425,8 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
       else if ((uhs_info_at((W *)a))->tag == 2) result = UHS_FALSE;
       else uhs_die("null: expected list");
       break;
+    case L_FOLD_FILTER: case L_FOLD_MAP:
+      result = uhs_fold_input(rt,argv,label == L_FOLD_FILTER); break;
     case L_COUNT_IF: result = uhs_count(rt,a,0,b); break;
     case L_FLAT_COUNT: result = uhs_count(rt,a,b,c); break;
     case L_FLAT_LENGTH: result = uhs_count(rt,0,a,b); break;
