@@ -119,7 +119,7 @@ data LExpr
   | LMatch [LExpr] [LClause]
   | LWorker Bool IntBody (Maybe LExpr) -- Bool result flag, optional lazy fallback
   | LChecked IntBody LExpr
-  | LKernel [Bool] String
+  | LKernel [(Int,Bool)] String -- zero-based argument slots in demand order, True for Double
   | LForeign String [NativeType] NativeType
 
 data NativeType = NativeInt | NativeDouble | NativeString | NativeUnit
@@ -665,7 +665,7 @@ convertExpr available expr = case expr of
     -- consumer inside a lazy tuple must not force its bounds at allocation.
     name <- freshClosureName
     let n = length args
-    addClosure (LClosure name LFun [] (replicate n "") (LKernel (replicate n False) code))
+    addClosure (LClosure name LFun [] (replicate n "") (LKernel [(i,False) | i <- [0..n-1]] code))
     convertApp available (Var name) args
   -- When a primitive already demands n first, let the evaluator suspend
   -- its update instead of entering the RHS on the native stack. This also
@@ -877,6 +877,10 @@ convertLocalBind recursiveAvailable (Bind name expr) = do
         Just (Replace worker) -> do
           addClosure (LClosure closureName LFun [] params worker)
           pure (LBind name closureName LFun [])
+        Just (Guarded predicate worker) -> do
+          lazy <- convertExpr (params ++ captured) body
+          addFunction name closureName captured params (LWorker predicate worker (Just lazy))
+          pure (LBind name closureName LFun captured)
         _ -> do
           body' <- convertExpr (params ++ captured) body
           addFunction name closureName captured params body'

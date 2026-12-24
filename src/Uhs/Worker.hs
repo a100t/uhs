@@ -1,5 +1,5 @@
 -- Demand-checked lowering of closed, first-order integer functions.
-module Uhs.Worker (selectWorker, workerPlan, predicatePlan, workerRefs, scalarLeaf, selectExact, affineLoop, quadratic) where
+module Uhs.Worker (selectWorker, workerPlan, predicatePlan, workerRefs, scalarLeaf, entryOrder, selectExact, affineLoop, quadratic) where
 
 import Uhs.Core
 import Uhs.Index
@@ -25,6 +25,27 @@ scalarLeaf (KReturn (KCall xs)) = all (null . refs) xs
 scalarLeaf (KReturn x) = null (refs x)
 scalarLeaf (KLet _ x next) = null (refs x) && scalarLeaf next
 scalarLeaf (KIf _ x y t f) = null (refs x) && null (refs y) && scalarLeaf t && scalarLeaf f
+
+-- Strictness alone does not order competing evaluations. Read only the
+-- unconditional prefix of the first test or result. Stop at a call, a
+-- conditional, or a possibly floated let. When all arguments are required
+-- we can complete the order if at most one slot is still missing.
+entryOrder :: Int -> IntBody -> Maybe [Int]
+entryOrder arity body = case [i | i <- [1..arity],not (i `elem` prefix)] of
+  _:_:_ -> Nothing
+  rest -> Just (prefix ++ rest)
+  where
+    prefix = unique (case body of
+      KReturn x -> visit x []
+      KIf _ x y _ _ -> visit x (visit y [])
+      KLet _ _ _ -> [])
+    visit (KSlot i) more = i:more
+    visit (KLit _) more = more
+    visit (KBin _ x y) more = visit x (visit y more)
+    visit (KSelect _ x y _ _) _ = visit x (visit y [])
+    visit _ _ = []
+    unique [] = []
+    unique (x:xs) = x : unique (filter (/=x) xs)
 
 -- If an argument is only conditionally demanded, specialize the loop only
 -- for inputs that are already values. Every transition must then be total:
@@ -282,7 +303,7 @@ affineLoop (KIf cmp (KSlot i) (KLit end) (KReturn (KSlot s)) step)
             code = "uint64_t end=" ++ bits end ++ ";\nif (!(uhs_bits_to_i64(" ++ x ++ ")" ++ cmp ++ "uhs_bits_to_i64(end)))\n"
               ++ "  " ++ y ++ "=uhs_advance(" ++ distance ++ "," ++ x ++ "," ++ y ++ args ++ ");\n"
               ++ "t[0]=uhs_mk_int(rt,uhs_bits_to_i64(" ++ y ++ ")); break;\n"
-        in Just (LKernel [False,False] code)
+        in Just (LKernel [(i-1,False),(s-1,False)] code)
       _ -> Nothing
   where
     linear = coefficients False

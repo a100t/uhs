@@ -8,7 +8,7 @@ module Uhs.Emit (emitModule) where
 import Uhs.Core
 import Uhs.Index
 import Uhs.Pass
-import Uhs.Worker (workerRefs)
+import Uhs.Worker (workerRefs, entryOrder)
 
 -- Read-only module tables ----------------------------------------------------
 
@@ -273,10 +273,10 @@ emitClosure _ (lbl,LClosure _ LFun [] params (LKernel kinds code)) =
   let count = length params
       load (i,d) = (if d then "double" else "uint64_t") ++ " v" ++ show i ++ " = "
         ++ (if d then "uhs_force_double" else "uhs_force_bits") ++ "(rt," ++ temp (i+1) ++ ");\n"
-      body = concatMap load (zip [0..] kinds) ++ "for (;;) {\n" ++ code ++ "}\n"
+      body = concatMap load kinds ++ "for (;;) {\n" ++ code ++ "}\n"
   in Right (makeEntry lbl 0 count (count+1) 0 body)
-emitClosure env (lbl,LClosure _ LFun [] params (LWorker predicate body fallback)) =
-  emitWorker env lbl params predicate body fallback
+emitClosure env (lbl,LClosure _ LFun caps params (LWorker predicate body fallback)) =
+  emitWorker env lbl caps params predicate body fallback
 emitClosure env closure = emitClosureWithBindings env closure
 
 -- Keep the regular entry ABI for higher-order uses and partial application.
@@ -286,8 +286,8 @@ workerSignature :: Int -> Int -> String
 workerSignature lbl n = "static uint64_t k" ++ show lbl ++ "(UhsRT *rt"
   ++ concat [",uint64_t x" ++ show i | i <- [1..n]] ++ ")"
 
-emitWorker :: ModEnv -> Int -> [String] -> Bool -> IntBody -> Maybe LExpr -> Either String String
-emitWorker env lbl params predicate body fallback = case runPass (workerCode reduction body) (ES (1 + slots body) 1 (closureTable env)) of
+emitWorker :: ModEnv -> Int -> [String] -> [String] -> Bool -> IntBody -> Maybe LExpr -> Either String String
+emitWorker env lbl caps params predicate body fallback = case runPass (workerCode reduction body) (ES (1 + slots body) 1 (closureTable env)) of
   Left err -> Left err
   Right (code, ES count labels _) ->
     let vars = [1..n]
@@ -305,7 +305,9 @@ emitWorker env lbl params predicate body fallback = case runPass (workerCode red
               "if (depth) { --depth; memcpy(v+1,rt->sp,sizeof next); rt->sp += words; goto again; }"
           , if null reduction then "return result;\n}" else "return acc;\n}"
           ]
-        load = concat ["uint64_t a" ++ show i ++ " = uhs_force_bits(rt," ++ temp i ++ ");\n" | i <- vars]
+        order = maybe vars id (entryOrder n body)
+        input i = temp (length caps + i)
+        load = concat ["uint64_t a" ++ show i ++ " = uhs_force_bits(rt," ++ input i ++ ");\n" | i <- order]
         call = "k" ++ show lbl ++ "(rt" ++ concat [",a" ++ show i | i <- vars] ++ ")"
         con key = case findName key (constructorTable env) of
           Just (i,_) -> "(W)&" ++ dataNodeName i
@@ -318,10 +320,11 @@ emitWorker env lbl params predicate body fallback = case runPass (workerCode red
       Just lazy -> do
         -- Do not enter a thunk to find out if the scalar version applies.
         -- A tail jump can retry the test after a lazy first iteration.
-        ((slow,result), ES slots _ _) <- runPass (emitIn True env (zip params vars) lazy) (ES (n+1) 0 (closureTable env))
-        let ready = concat ["uhs_ready_int(" ++ temp i ++ ") && " | i <- vars]
+        let bindings = zip (caps ++ params) [1..]
+        ((slow,result), ES slots _ _) <- runPass (emitIn True env bindings lazy) (ES (length bindings+1) 0 (closureTable env))
+        let ready = concat ["uhs_ready_int(" ++ input i ++ ") && " | i <- vars]
             fast = "recur: ;\nif (" ++ ready ++ "1) {\n" ++ entry ++ "UHS_RETURN(0);\n}\n"
-        Right (worker ++ makeEntry lbl 0 n slots result (fast ++ slow))
+        Right (worker ++ makeEntry lbl (length caps) n slots result (fast ++ slow))
   where
     n = length params
     reduction = if linearReduction "+" body then "+" else if linearReduction "*" body then "*" else ""
@@ -409,7 +412,9 @@ workerValue term = case term of
     cs <- inspect (\(ES _ _ entries) -> entries)
     values <- mapM workerValue args
     case findName name cs of
-      Just (lbl,LClosure _ LFun [] ps (LWorker False _ Nothing))
+      -- A strict callee with a path-dependent entry order can have a lazy
+      -- fallback. Direct callers already have all inputs in registers.
+      Just (lbl,LClosure _ LFun [] ps (LWorker False _ _))
         | length ps == length args && all (null . fst) values ->
           pure ("","k" ++ show lbl ++ "(rt" ++ concat [',':x | (_,x) <- values] ++ ")")
       _ -> abort "backend: invalid scalar call target"
@@ -468,7 +473,11 @@ checkedCode arity body = do
   code <- emit body
   let enter i = temp i ++ "=uhs_eval(rt," ++ temp i ++ "); if (!uhs_is_int_value(" ++ temp i ++ ")) goto boxed;\n"
         ++ "int64_t " ++ var i ++ "=uhs_int_value(" ++ temp i ++ ");\n"
-  pure ("{\n" ++ concatMap enter [1..arity] ++ "for (;;) {\n" ++ code ++ "}\n}\nboxed: ;\n")
+  let loads = case entryOrder arity body of
+        Just order -> concatMap enter order
+        Nothing -> concat ["if (!uhs_ready_int(" ++ temp i ++ ")) goto boxed;\n" | i <- [1..arity]]
+          ++ concatMap enter [1..arity]
+  pure ("{\n" ++ loads ++ "for (;;) {\n" ++ code ++ "}\n}\nboxed: ;\n")
   where
     var i = "a" ++ show i
     value (KSlot i) = pure ("",var i)

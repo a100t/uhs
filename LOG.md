@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 5,981,816-byte
+The previous-seed bootstrap and `./build verify` reproduced the 5,996,344-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
-tests passed. The C-built compiler passed 13 diagnostics, 80 optimized
-programs and 79 unoptimized programs under GC stress. Only `Fusion` is
+tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
+programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 155 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 156 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,24 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Lazy data and constructor tests
+### Worker entry evaluation order
+
+`WorkerOrder` exposed a difference between UHS modes: the optimized entry
+forced slot 1 first even when the first pattern tested slot 2. `entryOrder`
+now uses the first unconditional test or result to order unboxing. When
+several remaining slots could be next, use the ordinary entry until the
+arguments are evaluated. This includes closed local workers with recursive
+captures. Affine kernels load the tested counter before the accumulator.
+
+Pure exceptions can be imprecise. With both inputs throwing, GHC 9.8.4
+printed `22, 50005000, 11, 22` at -O0 and `11, 50005000, 11, 11` at -O2
+on `CounterOrder` (one number per line). The e2e golden records the former
+for both UHS modes. `WorkerOrder` separately agrees with GHC -O2. This
+build measured 4,645,888 compiler bytes, 11,273 Haskell lines and 82.59 s /
+570.3 MiB peak for self-emission. Retaining lazy entries costs some code:
+the development run of input 7 grew from 194,048 to 199,680 bytes.
+
+### Lazy data and constructor tests (`a4c5831`)
 
 `UHS_PACK` allocates small, saturated, fully lazy constructors from rooted
 frame slots. The fields are read **after** allocation in case GC moved

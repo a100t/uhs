@@ -10,7 +10,7 @@ import Uhs.Index
 import Uhs.Kernel (kernelPlans)
 import Uhs.Static (versions)
 import Uhs.Type (TypeInfo(..), Scheme(..), Type(..), intFunctionArity)
-import Uhs.Worker (selectWorker, workerPlan, predicatePlan, scalarLeaf, selectExact, affineLoop, quadratic)
+import Uhs.Worker (selectWorker, workerPlan, predicatePlan, scalarLeaf, entryOrder, selectExact, affineLoop, quadratic)
 
 -- All rule families share the same extractor. Cost is in relative units,
 -- with stable ties so a neutral expansion never displaces the input.
@@ -39,9 +39,12 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
     -- Guarded tests may call a self-contained reduction as well. These
     -- entries cannot call out to the caller or introduce a native cycle.
     tests = indexNames [(n,k) | (n,k,_,_) <- standalone]
-    select n args body = case findName n terminals of
-      Just entry -> Just entry
-      Nothing -> choose known n args body
+    select n args body = case candidate of
+      Just (Replace (LWorker p w Nothing)) | Nothing <- entryOrder (length args) w -> Just (Guarded p w)
+      _ -> candidate
+      where candidate = case findName n terminals of
+              Just entry -> Just entry
+              Nothing -> choose known n args body
     choose calls n args body =
       let original = maybe body id (findName n originals)
           sig = findName n types
@@ -55,7 +58,7 @@ selectEntry types ds core@(CoreModule bs _) optimized = select
           single = case original of { Match _ [_] -> True; _ -> False }
           workers = [w | arity > 0,arity == length args,Just w <- [workerPlan calls n args body]]
           candidates = Choice 100 Nothing :
-            [Choice 8 (Just (Replace (LKernel kinds code))) | single, Just (kinds,code) <- [findName n plans]] ++
+            [Choice 8 (Just (Replace (LKernel (zip [0..] kinds) code))) | single, Just (kinds,code) <- [findName n plans]] ++
             [Choice 6 (Just (Replace (LWorker False w Nothing))) | (True,w) <- workers] ++
             [Choice 10 (Just (Guarded False w)) | (False,w) <- workers] ++
             [Choice 7 (Just entry) | Just s <- [sig],sameType s predicate,Just entry <- [predicatePlan tests n args body]] ++

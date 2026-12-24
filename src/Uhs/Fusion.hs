@@ -236,7 +236,7 @@ fuseLoops (CoreModule binds _) = select
     select (Match [_] [Clause [PVar input] (Body body)]) =
       let (defs,call) = case body of { Let bs e -> (locals bs,e); _ -> ([],body) }
       in case plan input defs call of
-        Right code | null (drop 4096 code) -> Just (LKernel [False] code)
+        Right code | null (drop 4096 code) -> Just (LKernel [(0,False)] code)
         _ -> Nothing
     select _ = Nothing
     plan input defs expr = case expr of
