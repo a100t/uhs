@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,159,116-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,151,512-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 166 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 167 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,35 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Building prefixes onto lazy suffixes
+### Strict results of case expressions
+
+When a caller demands a match result, `Core.convertMatch` passes that
+demand to the selected body or successful guard. This lets the existing
+scalar arithmetic pass keep intermediate `Int` values unboxed inside
+that branch. Scrutinee handling and the success test for pattern guards
+stay separate. `StrictArms` exercises skipped fields, guard fallback,
+exceptions, overflow and comparisons up to the largest Unicode scalar.
+
+`Emit` skips redundant evaluation of literals and scalar results. Small
+integer literals use the same portable immediate range as deferred calls.
+`UHS_TEST` compares two immediate characters as well as two immediate
+integers when their tags agree. Rebuild the split runtime after updating
+`rt/uhs.h`.
+
+Against `33fc9a6`, with the module and runtime at `-Os`, 12 rotating runs
+at `z` including startup gave medians of 257.22 to 168.05 ms for
+`EditDistance` and 57.63 to 44.27 ms for `Packets`. GHC 9.8.4 `-O2` took
+59.05 and 42.06 ms respectively. All three builds agreed at `!`, `T` and
+`z`. Managed allocation stayed at 44,149,168 and 2,772,152 bytes respectively.
+
+On identical sources the instrumented compilers emitted 6,177,199 vs
+6,167,900 module bytes and allocated 6,394,624,224 vs 6,391,856,760 bytes.
+One pair took 54.89 vs 56.45 s, with 244.9 vs 244.7 MiB peak working set.
+The release compiler measured 4,785,664 bytes and `src` contains 11,637
+Haskell lines. The GHC-built compiler reproduced the seed. Unmodified
+Koka 3.2.2 passed the native, Node and diagnostic checks.
+
+### Building prefixes onto lazy suffixes (`33fc9a6`)
 
 The C backend passes the suffix of `"literal" ++ rest` straight to the
 batched string builder. The ordinary `shows` entry also builds directly

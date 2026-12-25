@@ -226,15 +226,16 @@ static inline int uhs_expect_bool(UhsRT *rt, W v) {
   return 0;
 }
 
-/* x and y are rooted slots, not expressions. Only two tagged Int values
-   bypass generic equality/ordering. Either operand may otherwise be lazy. */
+/* x and y are rooted slots, not expressions. Two immediates with matching
+   tags are either Ints or Chars. A Unicode scalar fits in the nonnegative
+   range of the same signed payload, including on 32-bit targets. */
 static inline int uhs_compare_test(UhsRT *rt, W fn, W x, W y) {
   rt->ar[0] = x;
   rt->ar[1] = y;
   return uhs_expect_bool(rt,uhs_call_known(rt,fn,2));
 }
 #define UHS_TEST(op,fn,x,y) \
-  (((x)&3)==1 && ((y)&3)==1 ? (UHS_INTVAL(x) op UHS_INTVAL(y)) : \
+  (UHS_ISIMM(x) && ((x)&3)==((y)&3) ? (UHS_INTVAL(x) op UHS_INTVAL(y)) : \
     uhs_compare_test(rt,(W)uhs_fun_##fn,(x),(y)))
 
 /* Enter only the intermediate pairs. Each eval roots its input and the

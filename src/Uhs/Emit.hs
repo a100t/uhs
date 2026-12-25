@@ -672,7 +672,11 @@ emitIn tail env bindings expr = case expr of
   LStrict n value body -> do
     (before,slot) <- emitExpr env bindings value
     (after,result) <- emitIn tail env ((n,slot):bindings) body
-    pure (before ++ "  " ++ temp slot ++ " = uhs_eval(rt, " ++ temp slot ++ ");\n" ++ after,result)
+    let force = case value of
+          LScalar _ _ -> ""
+          LLit _ -> ""
+          _ -> "  " ++ temp slot ++ " = uhs_eval(rt, " ++ temp slot ++ ");\n"
+    pure (before ++ force ++ after,result)
   LScalar names tree -> do
     result <- freshTemp
     values <- mapM (resolveName env bindings) names
@@ -828,6 +832,7 @@ closureCaptureCount (LClosure _ _ captures _ _) = length captures
 
 emitLiteral :: Int -> Literal -> String
 emitLiteral result literal = case literal of
+  LInt value | immediateInt value -> assign ("UHS_MKINT(" ++ cIntLiteral value ++ ")")
   LInt value -> assign ("uhs_mk_int(rt, (int64_t)(" ++ cIntLiteral value ++ "))")
   LChar value -> assign ("UHS_MKCHAR(" ++ show (fromEnum value) ++ ")")
   LDouble value -> assign ((if last value == 'f' then "uhs_mk_float" else "uhs_mk_double") ++ "(rt, " ++ value ++ ")")
@@ -994,7 +999,7 @@ emitRightWithEnv _ env bindings failure done result (LTrial trial) = do
     ++ "  " ++ temp result ++ " = ((W *)" ++ v ++ ")[1]; goto " ++ cLabel done ++ ";\n")
 
 -- Branch on the test once. Preserve the ordinary comparison path for
--- structural values, characters, boxed numbers and unevaluated operands.
+-- structural values, boxed numbers and unevaluated operands.
 emitTest :: ModEnv -> [(String,Int)] -> Int -> LExpr -> EM String
 emitTest env bs = branch False
   where

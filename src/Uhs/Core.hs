@@ -5,7 +5,7 @@
 -- be compiled by MicroHs.
 
 module Uhs.Core
-  ( Literal(..), Expr(..), Bind(..), Clause(..), Right(..), Pattern(..)
+  ( Literal(..), immediateInt, Expr(..), Bind(..), Clause(..), Right(..), Pattern(..)
   , ConInfo(..), CoreModule(..), desugarModule, liveProgram, liveLet, freeVarsExpr, lambdaSpine, Demand(..)
   , LModule(..), LClosure(..), LKind(..), LExpr(..), LBind(..), LClause(..)
   , LRight(..), IntTerm(..), IntBody(..), Entry(..), NativeType(..), foreignClosures, closureConvert, closureConvertWith
@@ -19,6 +19,10 @@ import Uhs.Pass
 -- Core IR -------------------------------------------------------------------
 
 data Literal = LInt Int | LChar Char | LDouble String | LString String
+
+-- Two tag bits and a sign bit must fit even on a 32-bit target.
+immediateInt :: Int -> Bool
+immediateInt n = n >= -536870912 && n < 536870912
 
 data Expr
   = Var String
@@ -718,21 +722,28 @@ convertExpr available expr = case expr of
     case demand of
       Just (Demand _ pick _) | Just (n,rhs) <- pick binds body -> forceLocal available binds body n rhs
       _ -> convertLet available binds body
-  Match [test] rows@[Clause [PCon "True" []] (Body _),Clause [PCon "False" []] (Body _)] -> do
-    condition <- convertTest available test
-    arms <- mapM (convertClause available) rows
-    pure (LMatch [condition] arms)
-  -- A variable or wildcard in the first clause may never demand the
-  -- scrutinee. Keep it shared if subsequent guarded clauses need it.
-  Match [x] clauses@(Clause [pat] _ : _) | irrefutable pat -> do
-    (bindings, arg) <- convertArgument available x
-    clauses' <- mapM (convertClause available) clauses
-    let matched = LMatch [arg] clauses'
-    pure (if null bindings then matched else LLet bindings matched)
-  Match scruts clauses -> do
-    scruts' <- mapM (convertForced available) scruts
-    clauses' <- mapM (convertClause available) clauses
-    pure (LMatch scruts' clauses')
+  Match xs rows -> convertMatch convertExpr available xs rows
+
+-- Only the selected result inherits a surrounding demand. Tests, scrutinees
+-- and guard failures have the same evaluation order in either context.
+type Convert = [String] -> Expr -> C LExpr
+
+convertMatch :: Convert -> [String] -> [Expr] -> [Clause] -> C LExpr
+convertMatch result available [test] rows@[Clause [PCon "True" []] (Body _),Clause [PCon "False" []] (Body _)] = do
+  condition <- convertTest available test
+  arms <- mapM (convertClause result available) rows
+  pure (LMatch [condition] arms)
+-- A variable or wildcard in the first clause may never demand the
+-- scrutinee. Keep it shared if subsequent guarded clauses need it.
+convertMatch result available [x] rows@(Clause [pat] _ : _) | irrefutable pat = do
+  (bindings, arg) <- convertArgument available x
+  arms <- mapM (convertClause result available) rows
+  let matched = LMatch [arg] arms
+  pure (if null bindings then matched else LLet bindings matched)
+convertMatch result available xs rows = do
+  scruts <- mapM (convertForced available) xs
+  arms <- mapM (convertClause result available) rows
+  pure (LMatch scruts arms)
 
 irrefutable :: Pattern -> Bool
 irrefutable PWild = True
@@ -781,6 +792,7 @@ convertForced :: [String] -> Expr -> C LExpr
 convertForced available e = do
   demand <- getDemand
   case (demand,e) of
+    (Just _,Match xs rows) -> convertMatch convertForced available xs rows
     (Just _,App (App (Var op) a) b) | op == "min" || op == "max" -> do
       left <- convertForced available a
       right <- convertForced available b
@@ -853,7 +865,7 @@ convertArgument available expr = case expr of
         pure ([LBind binder closureName LThunk captured], LVar binder)
   where
     small (Var _) = True
-    small (Lit (LInt n)) = n >= -536870912 && n < 536870912
+    small (Lit (LInt n)) = immediateInt n
     small (Lit (LChar _)) = True
     small _ = False
     delay f args = do
@@ -898,12 +910,12 @@ convertLocalBind recursiveAvailable (Bind name expr) = do
       addClosure (LClosure closureName LThunk captured [] body')
       pure (LBind name closureName LThunk captured)
 
-convertClause :: [String] -> Clause -> C LClause
-convertClause available (Clause original right) = do
+convertClause :: Convert -> [String] -> Clause -> C LClause
+convertClause result available (Clause original right) = do
   let parts = map delayPattern original
       pats = map fst parts
       bound = uniqueNames (concatMap patternBinders pats)
-  right' <- convertRight (bound ++ available) (wrapRight (concatMap snd parts) right)
+  right' <- convertRight result (bound ++ available) (wrapRight (concatMap snd parts) right)
   pure (LClause pats right')
 
 delayPattern :: Pattern -> (Pattern,[Bind])
@@ -916,18 +928,17 @@ delayPattern (PForce p) = case delayPattern p of
   (q,bs) -> (PForce q,bs)
 delayPattern p = (p,[])
 
-convertRight :: [String] -> Right -> C LRight
-convertRight available (Body body) = do
-  body' <- convertExpr available body
-  pure (LBody body')
-convertRight available (Trial e) = fmap LTrial (convertExpr available e)
-convertRight available (Guards guards) = do
+convertRight :: Convert -> [String] -> Right -> C LRight
+convertRight result available (Body body) = fmap LBody (result available body)
+-- A trial produces a success wrapper, not the selected value itself.
+convertRight _ available (Trial e) = fmap LTrial (convertExpr available e)
+convertRight result available (Guards guards) = do
   guards' <- mapM convertGuard guards
   pure (LGuards guards')
   where
     convertGuard (guard, expr) = do
       guard' <- convertTest available guard
-      expr' <- convertExpr available expr
+      expr' <- result available expr
       pure (guard', expr')
 
 captures :: [String] -> Expr -> [String]
