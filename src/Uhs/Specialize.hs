@@ -1106,6 +1106,12 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
             (_,t) -> t
       impl <- monoEvidence sp n arg
       pure [(useKey sp n,impl)]
+    -- An instance can define show and showsPrec independently. Select its
+    -- precise method before falling back to appending the ordinary rendering.
+    select (sp,"shows",ty) | sig@(TFun arg _) <- applySubst sub ty,
+      Just impl <- lookup (dictionaryKey "showsPrec" (showHead arg)) own = do
+        method <- specializeMethod sp impl (TFun tInt sig)
+        pure [(useKey sp "shows",HsApp sp method (HsIntLit sp 0))]
     select (sp,n,ty) | n == "showList" || (n `elem` ["show","print","shows"] && specialShow (receiver n (applySubst sub ty))) = do
       render <- showEvidence sp (receiver n (applySubst sub ty))
       let post = if n == "print" then "putStrLn" else "++"
@@ -1171,19 +1177,6 @@ specializeUses unit keys own (S _ sub _ _ _ ev) ds = do
               (HsApp sp (HsLambda sp [PVar sp "\0text"] (call "++" [body,var "\0tail"])) (HsApp sp render x)))
         pure [(useKey sp "showsPrec",method)]
       _ -> Left (show sp ++ ": invalid showsPrec type")
-    select (sp,n,ty) | n `elem` ["show","shows","print"] = case applySubst sub ty of
-      TFun (TCon t) _ ->
-        let method = if n == "print" then "show" else if n == "shows" then "showsPrec" else n
-        in case lookup (dictionaryKey method t) own of
-          Nothing -> Right []
-          Just impl ->
-            let fn = HsVar sp [impl]
-                call = case n of
-                  "print" -> HsApp sp (HsApp sp (HsVar sp ["."]) (HsVar sp ["putStrLn"])) fn
-                  "shows" -> HsApp sp fn (HsIntLit sp 0)
-                  _ -> fn
-            in Right [(useKey sp n,call)]
-      concreteType -> ordinary sp n concreteType
     select (sp,n,ty) = do
       ordinary sp n (applySubst sub ty)
     contextEvidence sp family ty = case take 5 family of

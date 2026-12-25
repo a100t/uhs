@@ -557,12 +557,20 @@ static W uhs_prepend_units(UhsRT *rt, const void *src, size_t count, enum UhsUni
   return tail;
 }
 
+W uhs_prepend_chars(UhsRT *rt, const uint32_t *s, size_t count, W tail) {
+  return uhs_prepend_units(rt,s,count,UHS_SCALARS,tail);
+}
+
+W uhs_prepend_string(UhsRT *rt, const char *s, W tail) {
+  return uhs_prepend_units(rt,s,strlen(s),UHS_OCTETS,tail);
+}
+
 W uhs_mk_chars(UhsRT *rt, const uint32_t *s, size_t count) {
-  return uhs_prepend_units(rt,s,count,UHS_SCALARS,UHS_NIL);
+  return uhs_prepend_chars(rt,s,count,UHS_NIL);
 }
 
 W uhs_mk_string(UhsRT *rt, const char *s) {
-  return uhs_prepend_units(rt,s,strlen(s),UHS_OCTETS,UHS_NIL);
+  return uhs_prepend_string(rt,s,UHS_NIL);
 }
 
 /* ---------------- direct-C eval/apply and builtins ----------------
@@ -2657,7 +2665,11 @@ static void uhs_render(UhsRT *rt, W value, UhsBuf *out, const char *shape) {
   *out = buf;
 }
 
-static W uhs_show_as(UhsRT *rt, W value, const char *shape, int length_only) {
+/* A zero tail requests only the size. Otherwise the tail is a lazy list
+   which can move while the value (including nested fields) is rendered. */
+static W uhs_show_as(UhsRT *rt, W value, const char *shape, W tail) {
+  UhsRoot root;
+  uhs_push_root(rt,&root,&tail);
   value = uhs_eval(rt,value);
   char digits[20], *end = digits + sizeof digits;
   UhsBuf buf = {0,0,0};
@@ -2671,13 +2683,14 @@ static W uhs_show_as(UhsRT *rt, W value, const char *shape, int length_only) {
     text = buf.data ? buf.data : "";
     len = strlen(text);
   }
-  W result = length_only ? uhs_mk_int(rt,uhs_bits_to_i64(len))
-                         : uhs_prepend_units(rt,text,len,UHS_OCTETS,UHS_NIL);
+  W result = tail ? uhs_prepend_units(rt,text,len,UHS_OCTETS,tail)
+                  : uhs_mk_int(rt,uhs_bits_to_i64(len));
+  uhs_pop_root(rt,&root);
   if (buf.data) free(buf.data);
   return result;
 }
 
-static W uhs_b_show(UhsRT *rt, W value) { return uhs_show_as(rt,value,NULL,0); }
+static W uhs_b_show(UhsRT *rt, W value) { return uhs_show_as(rt,value,NULL,UHS_NIL); }
 
 static void uhs_output_string(UhsRT *rt, W value) {
   UhsRoot root;
@@ -3321,14 +3334,11 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
     case L_SHOW_AS: {
       UhsBuf shape = {0,0,0};
       uhs_b_string_bytes(rt,a,&shape,0);
-      result = uhs_show_as(rt,b,shape.data,0);
+      result = uhs_show_as(rt,b,shape.data,UHS_NIL);
       free(shape.data);
       break;
     }
-    case L_SHOWS:
-      a = uhs_b_show(rt,a);
-      result = uhs_b_append(rt,a,b);
-      break;
+    case L_SHOWS: result = uhs_show_as(rt,a,NULL,b); break;
     case L_ENCODE_D: case L_ENCODE_F: {
       a = uhs_eval(rt,a);
       int64_t e = uhs_expect_int(rt,b);
@@ -3614,7 +3624,7 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
       result = uhs_project(rt,a,label == L_FST ? "1" : "2");
       break;
     case L_SHOW: result = uhs_b_show(rt, a); break;
-    case L_SHOWN_LENGTH: result = uhs_show_as(rt,a,NULL,1); break;
+    case L_SHOWN_LENGTH: result = uhs_show_as(rt,a,NULL,0); break;
     case L_ERROR: {
       UhsBuf buf = { 0, 0, 0 };
       (void)uhs_b_string_bytes(rt, a, &buf, 0);

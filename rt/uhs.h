@@ -184,6 +184,8 @@ int  uhs_is_int_value(W v);          /* v must already be evaluated */
 int64_t uhs_int_value(W v);          /* v must already be evaluated */
 W    uhs_mk_string(UhsRT *rt, const char *s);
 W    uhs_mk_chars(UhsRT *rt, const uint32_t *s, size_t count);
+W    uhs_prepend_string(UhsRT *rt, const char *s, W tail);
+W    uhs_prepend_chars(UhsRT *rt, const uint32_t *s, size_t count, W tail);
 W    uhs_mk_char(UhsRT *rt, uint32_t c);
 W    uhs_mk_double(UhsRT *rt, double d);
 W    uhs_mk_float(UhsRT *rt, float f);

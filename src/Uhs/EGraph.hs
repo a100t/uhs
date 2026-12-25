@@ -341,6 +341,8 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       in (c:cs,g2)
     -- Only an unshared application spine is consumed here. The source,
     -- callback and seed still pass through ordinary lazy argument lowering.
+    fuse _ (App (Var "++") (App (Var "show") value)) rest = [call "shows" value rest]
+    fuse _ (App (Var "++") xs) rest = [e | Just e <- [prefix 8 xs rest]]
     fuse _ (App (App (Var f) a) b) c = case findName f folds of
       Nothing -> []
       Just (i,j,k) ->
@@ -366,6 +368,11 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       _ -> []
       where match p x y = [call name x y | (a,b,Bind name _) <- pairs,a == p,b == fold]
     fuse _ _ _ = []
+    -- Replace the terminating [] of a short, visible spine. Never chase a
+    -- variable (shared or cyclic), duplicate a head or inspect the suffix.
+    prefix _ (Var "[]") rest = Just rest
+    prefix n (App (App (Var ":") h) t) rest | n > 0 = fmap (call ":" h) (prefix (n-1) t rest)
+    prefix _ _ _ = Nothing
     range env (Var n) = [(view,0) | Just (RangeView view) <- [lookup n env]]
     range env (App (App (Var dropFn) (Lit (LInt k))) (Var n)) | lookup dropFn prelude == Just "drop" =
       [(view,max 0 k) | Just (RangeView view) <- [lookup n env]]
@@ -489,6 +496,7 @@ binary op x y = case (op,x,y) of
   ("||",_,Var "False") -> [x]
   ("const",_,_) -> [x]
   ("++",Var "[]",_) -> [y]
+  ("++",Lit (LString []),_) -> [y]
   ("++",_,Var "[]") -> [x]
   ("map",Var "id",_) -> [y]
   ("mod",App (App (Var "mod") _) (Lit (LInt n)),Lit (LInt m)) | n == m && m > 0 -> [x]

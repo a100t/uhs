@@ -696,6 +696,13 @@ emitIn tail env bindings expr = case expr of
 -- Fill argument registers only after the last potentially allocating
 -- expression. In particular a nested call may reuse all of the registers.
 emitKnown :: Bool -> ModEnv -> [(String,Int)] -> String -> [LExpr] -> EM (String,Int)
+-- The suffix has already passed through lazy argument conversion. Build
+-- the literal once with that rooted slot as its tail, rather than copying
+-- each character into another list through the ordinary append entry.
+emitKnown _ env bs "++" [LLit (LString text),rest] = do
+  (code,slot) <- emitExpr env bs rest
+  result <- freshTemp
+  pure (code ++ "  " ++ temp result ++ " = " ++ stringLiteral text (Just slot) ++ ";\n",result)
 emitKnown _ env bs op [a,b] | op == "min" || op == "max" = do
   (ca,x) <- emitExpr env bs a
   (cb,y) <- emitExpr env bs b
@@ -824,15 +831,21 @@ emitLiteral result literal = case literal of
   LInt value -> assign ("uhs_mk_int(rt, (int64_t)(" ++ cIntLiteral value ++ "))")
   LChar value -> assign ("UHS_MKCHAR(" ++ show (fromEnum value) ++ ")")
   LDouble value -> assign ((if last value == 'f' then "uhs_mk_float" else "uhs_mk_double") ++ "(rt, " ++ value ++ ")")
-  LString [] -> assign "uhs_mk_nil(rt)"
+  LString text -> assign (stringLiteral text Nothing)
+  where assign value = "  " ++ temp result ++ " = " ++ value ++ ";\n"
+
+stringLiteral :: String -> Maybe Int -> String
+stringLiteral [] rest = maybe "uhs_mk_nil(rt)" temp rest
+stringLiteral text rest
   -- Ordinary ASCII fits in a C literal. Keep counted code points for
   -- embedded NULs, non-ASCII and strings beyond C99's translation limit.
-  LString text | length text <= 2047 && all printable text ->
-    assign ("uhs_mk_string(rt, \"" ++ cEscape text ++ "\")")
-  LString text -> assign ("uhs_mk_chars(rt, (const uint32_t[]){"
-    ++ concatMap (\c -> show (fromEnum c) ++ ",") text ++ "}, " ++ show (length text) ++ ")")
+  | length text <= 2047 && all printable text = build "string" ("\"" ++ cEscape text ++ "\"")
+  | otherwise = build "chars" ("(const uint32_t[]){"
+    ++ concatMap (\c -> show (fromEnum c) ++ ",") text ++ "}, " ++ show (length text))
   where
-    assign value = "  " ++ temp result ++ " = " ++ value ++ ";\n"
+    build kind args = case rest of
+      Nothing -> "uhs_mk_" ++ kind ++ "(rt, " ++ args ++ ")"
+      Just slot -> "uhs_prepend_" ++ kind ++ "(rt, " ++ args ++ "," ++ temp slot ++ ")"
     printable c = c == '\n' || c == '\t' || (c >= ' ' && c <= '~')
 
 cIntLiteral :: Int -> String
@@ -1100,7 +1113,7 @@ fastBuiltins =
   , ("&&", ("and",2)), ("||", ("or",2)), ("quot", ("quot",2)), ("rem", ("rem",2))
   , ("div", ("div",2)), ("mod", ("mod",2)), ("concatMap", ("concatmap",2))
   , ("foldr", ("foldr",3)), (".", ("compose",3)), ("$", ("apply",2))
-  , ("show", ("show",1)), ("length", ("length",1)), ("not", ("not",1))
+  , ("show", ("show",1)), ("shows", ("shows",2)), ("length", ("length",1)), ("not", ("not",1))
   , (">>=", ("bind",2)), (">>", ("then",2)), ("print", ("print",1)) ] ++ foldBuiltins ++ reductionBuiltins
 
 builtinNames :: [String]

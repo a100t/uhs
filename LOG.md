@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,217,273-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,159,116-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 165 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 166 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,35 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Folding packed bytes and text directly
+### Building prefixes onto lazy suffixes
+
+The C backend passes the suffix of `"literal" ++ rest` straight to the
+batched string builder. The ordinary `shows` entry also builds directly
+onto a rooted suffix. Rebuild the split runtime for `uhs_prepend_string`
+and `uhs_prepend_chars`. `EGraph` can use `shows` for a primitive `show`
+followed by append, and replace the final `[]` of a visible prefix of up
+to eight cons cells. It never follows a variable into a shared or cyclic
+list. `AppendPrefixes` checks delayed exceptions, cyclic tails, NULs,
+Unicode and custom renderers. The latter exposed a bug in both modes:
+`shows` at a known instance now selects `showsPrec 0` even if the user
+also supplied a distinct `show`. The C test verifies suffix identity
+after moving collections across multiple reservations.
+
+`Segments` at `z`, `b6740b8` vs this version: 410,272 to 322,432 cells,
+8,875,424 to 6,884,384 managed bytes and 273,126 to 214,566 reservations.
+Nine rotating samples including startup gave medians of 89.64 to 74.00 ms
+with module and runtime at `-Os`. GHC 9.8.4 `-O2` took 58.48 ms. All three
+builds agreed at `!`, `T` and `z`.
+
+Instrumented self-emission on identical current sources allocated
+6,588,885,152 vs 6,392,090,024 bytes, copied 7,507,624,592 vs 7,200,213,896
+bytes and emitted 6,253,673 vs 6,175,429 module bytes. Peak working set
+was 245.6 vs 244.9 MiB; one pair took 57.90 vs 56.02 s. The installed
+compiler shrank from 4,803,584 to 4,785,152 bytes, with 11,621 Haskell
+lines in `src`. The GHC-built compiler reproduced the seed. Koka 3.2.2
+built unmodified and passed the native, Node and diagnostic checks.
+
+### Folding packed bytes and text directly (`b6740b8`)
 
 `EGraph` recognizes unshared applications of the native unpackers and
 their exact aliases. Machine `Int` sums and products (including mapped

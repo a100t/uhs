@@ -182,6 +182,20 @@ static void check_strings(UhsRT *rt) {
       check(xs == uhs_mk_nil(rt),"string tail");
     }
   }
+  /* Root the shared suffix separately to check identity after relocation.
+     The second prefix has only the first prefix as its tail root. */
+  W suffix = uhs_mk_string(rt,"done");
+  UhsRoot end = {&suffix,rt->roots};
+  rt->roots = &end;
+  xs = uhs_prepend_chars(rt,chars,1025,suffix);
+  xs = uhs_prepend_string(rt,octets,xs);
+  for (size_t i = 0; i < 2050; ++i) {
+    if (i % 256 == 0) uhs_gc(rt);
+    uint32_t c = i < 1025 ? (unsigned char)octets[i] : chars[i-1025];
+    check(((W *)xs)[1] == UHS_MKCHAR(c),"appended prefix data");
+    xs = ((W *)xs)[2];
+  }
+  check(xs == suffix,"appended suffix identity");
   rt->roots = root.next;
 }
 
