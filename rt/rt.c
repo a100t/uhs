@@ -117,9 +117,14 @@ static struct UhsStatics *uhs_statics_list;
 /* Like generated CAFs, these entry addresses belong to the linked module.
    No moving values or per-invocation state live in this table. */
 static const UhsFoldStep *uhs_fold_steps;
+static const UhsByteMap *uhs_byte_maps;
 
 void uhs_register_fold_steps(const UhsFoldStep *steps) {
   uhs_fold_steps = steps;
+}
+
+void uhs_register_byte_maps(const UhsByteMap *maps) {
+  uhs_byte_maps = maps;
 }
 
 typedef struct UhsCallback {
@@ -580,6 +585,7 @@ enum {
   L_RANGE_LENGTH, L_SUM_RANGE, L_SUM_MAP_RANGE,
   L_COUNT_IF, L_FLAT_COUNT, L_FLAT_LENGTH, L_LAST_TAKE,
   L_FOLD_FILTER, L_FOLD_MAP, L_SHOWN_LENGTH,
+  L_FOLD_PACKED, L_FILTER_PACKED, L_SUM_PACKED, L_PRODUCT_PACKED, L_COUNT_PACKED,
 
   L_H_APPEND = 200, L_H_APPLY, L_H_MAP, L_H_FILTER, L_H_CONCAT,
   L_H_CONCATMAP, L_H_FOLDR, L_H_ENUMFROM, L_H_ENUMFROMTO,
@@ -700,6 +706,11 @@ UHS_STATIC_FUN(flatLength, L_FLAT_LENGTH, 2, "flatLength");
 UHS_STATIC_FUN(lastTake, L_LAST_TAKE, 2, "lastTake");
 UHS_STATIC_FUN(foldFilter, L_FOLD_FILTER, 4, "foldFilter");
 UHS_STATIC_FUN(foldMap, L_FOLD_MAP, 4, "foldMap");
+UHS_STATIC_FUN(foldPacked, L_FOLD_PACKED, 4, "foldPacked");
+UHS_STATIC_FUN(filterPacked, L_FILTER_PACKED, 4, "filterPacked");
+UHS_STATIC_FUN(sumPacked, L_SUM_PACKED, 2, "sumPacked");
+UHS_STATIC_FUN(productPacked, L_PRODUCT_PACKED, 2, "productPacked");
+UHS_STATIC_FUN(countPacked, L_COUNT_PACKED, 2, "countPacked");
 UHS_STATIC_FUN(numAdd,L_NADD,2,"num+");
 UHS_STATIC_FUN(numSub,L_NSUB,2,"num-");
 UHS_STATIC_FUN(numMul,L_NMUL,2,"num*");
@@ -1736,6 +1747,78 @@ static size_t uhs_view_len(W v) {
   return ((W *)v)[4];
 }
 
+/* Both scan directions delimit a lead byte and up to three continuation
+   bytes. Use the same scalar checks for unpacking, validation and folds. */
+static uint32_t uhs_utf8_scalar(const unsigned char *s, size_t count) {
+  unsigned first = s[0];
+  uint32_t c;
+  if (count == 1 && first < 0x80) return first;
+  if (count == 2 && first >= 0xc2 && first < 0xe0) c = first & 31;
+  else if (count == 3 && first >= 0xe0 && first < 0xf0) c = first & 15;
+  else if (count == 4 && first >= 0xf0 && first <= 0xf4) c = first & 7;
+  else { uhs_die("invalid UTF-8 sequence"); return 0; }
+  for (size_t i = 1; i < count; ++i) c = (c << 6) | (s[i] & 63);
+  if ((count == 3 && c < 0x800) || (count == 4 && c < 0x10000) ||
+      c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) uhs_die("invalid UTF-8 scalar");
+  return c;
+}
+
+/* The owner slot must stay rooted across callbacks. Only the block's
+   contents have stable addresses, even when the view is a short slice. */
+typedef struct {
+  const unsigned char *p, *end;
+  int bytes;
+} UhsPacked;
+
+static UhsPacked uhs_packed_input(UhsRT *rt, W *owner) {
+  *owner = uhs_eval(rt,*owner);
+  const unsigned char *p = uhs_view_data(*owner);
+  UhsPacked input = {p,p + uhs_view_len(*owner),uhs_info_at((W *)*owner) == &uhs_info_bytes};
+  return input;
+}
+
+static W uhs_packed_next(UhsPacked *input) {
+  const unsigned char *s = input->p;
+  if (s == input->end) return 0;
+  ++input->p;
+  if (input->bytes) return UHS_MKINT(*s);
+  if (*s < 0x80) return UHS_MKCHAR(*s);
+  while (input->p != input->end && input->p - s < 4 && (*input->p & 0xc0) == 0x80) ++input->p;
+  return UHS_MKCHAR(uhs_utf8_scalar(s,(size_t)(input->p - s)));
+}
+
+/* Test identity once without forcing a possible function thunk. Only byte
+   inputs already meet a scalar worker's Int guard. Both arguments are
+   rooted slots in the caller for the general allocating callback path. */
+static W uhs_reduce_packed(UhsRT *rt, int label, W *fn, W *owner) {
+  UhsPacked input = uhs_packed_input(rt,owner);
+  int product = label == L_PRODUCT_PACKED, count = label == L_COUNT_PACKED;
+  uint64_t acc = product ? 1 : 0;
+  if (input.bytes && uhs_byte_maps) {
+    for (const UhsByteMap *m = uhs_byte_maps; m->closure; ++m) {
+      if ((W)m->closure != *fn || m->predicate != count) continue;
+      while (input.p != input.end) {
+        uint64_t x = m->apply(rt,*input.p++);
+        if (product) acc *= x;
+        else acc += count ? x != 0 : x;
+      }
+      return uhs_mk_int(rt,uhs_bits_to_i64(acc));
+    }
+  }
+  /* Both alphabets fit in nonnegative immediates. For these exact
+     conversions the payload is already the mapped machine integer. */
+  int code = *fn == (W)uhs_fun_fromEnum || *fn == (input.bytes ? (W)uhs_fun_id : (W)uhs_fun_ord);
+  W item;
+  while ((item = uhs_packed_next(&input)) != 0) {
+    if (count) acc += uhs_expect_bool(rt,uhs_apply(rt,*fn,item));
+    else {
+      uint64_t x = code ? item >> 2 : uhs_force_bits(rt,uhs_apply(rt,*fn,item));
+      acc = product ? acc * x : acc + x;
+    }
+  }
+  return uhs_mk_int(rt,uhs_bits_to_i64(acc));
+}
+
 static int uhs_text_cmp(W a, W b) {
   size_t x = uhs_view_len(a), y = uhs_view_len(b);
   int cmp = memcmp(uhs_view_data(a),uhs_view_data(b),x < y ? x : y);
@@ -2079,20 +2162,29 @@ static W uhs_b_andor(UhsRT *rt, W xs, int is_and) {
    delayed and the initial seed untouched until the step itself needs it.
    A failed filter does not run the step. Neither case enters the next
    input until the current update has finished. */
-static W uhs_fold_input(UhsRT *rt, W *argv, int filter) {
+static W uhs_fold_input(UhsRT *rt, W *argv, int label) {
   W s[] = {argv[0],argv[1],argv[2],argv[3],0};
   UhsFrame frame = {rt->frames,s,5};
   const UhsFoldStep *step = uhs_fold_steps;
+  int filter = label == L_FOLD_FILTER || label == L_FILTER_PACKED;
+  int map = !filter && s[2] != (W)uhs_fun_id;
+  UhsPacked input = {0};
   uint64_t acc = 0;
   int first = 1;
   rt->frames = &frame;
   if (argv == rt->ar) rt->ar[3] = 0;
+  if (label == L_FOLD_PACKED || label == L_FILTER_PACKED) input = uhs_packed_input(rt,&s[3]);
   for (;;) {
-    int tag = uhs_match_tag(rt,&s[3]);
-    if (tag == 3) break;
-    if (tag != 2) uhs_die("fold: expected list");
-    s[4] = ((W *)s[3])[1];
-    s[3] = ((W *)s[3])[2];
+    if (input.p) {
+      s[4] = uhs_packed_next(&input);
+      if (!s[4]) break;
+    } else {
+      int tag = uhs_match_tag(rt,&s[3]);
+      if (tag == 3) break;
+      if (tag != 2) uhs_die("fold: expected list");
+      s[4] = ((W *)s[3])[1];
+      s[3] = ((W *)s[3])[2];
+    }
     if (filter) {
       if (!uhs_expect_bool(rt,uhs_apply(rt,s[2],s[4]))) continue;
     }
@@ -2105,12 +2197,12 @@ static W uhs_fold_input(UhsRT *rt, W *argv, int filter) {
     }
     if (step) {
       if (first && !step->item_first) acc = uhs_force_bits(rt,s[1]);
-      if (!filter) s[4] = uhs_apply(rt,s[2],s[4]);
+      if (map) s[4] = uhs_apply(rt,s[2],s[4]);
       uint64_t item = uhs_force_bits(rt,s[4]);
       if (first && step->item_first) acc = uhs_force_bits(rt,s[1]);
       acc = step->apply(rt,acc,item);
     } else {
-      if (!filter) s[4] = uhs_defer(rt,s[2],s[4],0);
+      if (map) s[4] = uhs_defer(rt,s[2],s[4],0);
       rt->ar[0] = s[1]; rt->ar[1] = s[4];
       s[1] = uhs_eval(rt,uhs_apply_many(rt,s[0],2,0));
     }
@@ -2395,17 +2487,7 @@ static W uhs_utf8_decode(UhsRT *rt, const unsigned char *bytes, size_t end, size
   while (end) {
     size_t start = end - 1;
     while (start && end - start < 4 && (bytes[start] & 0xc0) == 0x80) --start;
-    unsigned first = bytes[start];
-    size_t count = end - start;
-    uint32_t c;
-    if (count == 1 && first < 0x80) c = first;
-    else if (count == 2 && first >= 0xc2 && first < 0xe0) c = first & 31;
-    else if (count == 3 && first >= 0xe0 && first < 0xf0) c = first & 15;
-    else if (count == 4 && first >= 0xf0 && first <= 0xf4) c = first & 7;
-    else { uhs_die("invalid UTF-8 sequence"); return 0; }
-    for (size_t i = start + 1; i < end; ++i) c = (c << 6) | (bytes[i] & 63);
-    if ((count == 3 && c < 0x800) || (count == 4 && c < 0x10000) ||
-        c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) uhs_die("invalid UTF-8 scalar");
+    uint32_t c = uhs_utf8_scalar(bytes+start,end-start);
     if (length) ++*length;
     else result = uhs_mk_cons(rt,UHS_MKCHAR(c),result);
     end = start;
@@ -3480,8 +3562,10 @@ static W uhs_runtime_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
       else if ((uhs_info_at((W *)a))->tag == 2) result = UHS_FALSE;
       else uhs_die("null: expected list");
       break;
-    case L_FOLD_FILTER: case L_FOLD_MAP:
-      result = uhs_fold_input(rt,argv,label == L_FOLD_FILTER); break;
+    case L_FOLD_FILTER: case L_FOLD_MAP: case L_FOLD_PACKED: case L_FILTER_PACKED:
+      result = uhs_fold_input(rt,argv,label); break;
+    case L_SUM_PACKED: case L_PRODUCT_PACKED: case L_COUNT_PACKED:
+      result = uhs_reduce_packed(rt,label,&a,&b); break;
     case L_COUNT_IF: result = uhs_count(rt,a,0,b); break;
     case L_FLAT_COUNT: result = uhs_count(rt,a,b,c); break;
     case L_FLAT_LENGTH: result = uhs_count(rt,0,a,b); break;
@@ -4173,6 +4257,7 @@ void uhs_init(UhsRT *rt) {
   rt->force_last = NULL;
   rt->force_last_count = 0;
   uhs_fold_steps = NULL;
+  uhs_byte_maps = NULL;
   rt->frames = &rt->pending;
   rt->tail_call = 0;
   rt->tail_fn = 0;

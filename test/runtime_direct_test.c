@@ -14,6 +14,9 @@ static UhsInfo i_return_succ = { 1003, TAG_FUN, 0, 1, "test-return-succ" };
 static W f_return_succ[1] = { (W)&i_return_succ };
 static UhsInfo i_gc_thunk = { 1004, TAG_THUNK, 0, 0, "test-gc-thunk" };
 static UhsInfo i_gc_fun = { 1005, TAG_THUNK, 0, 0, "test-gc-function" };
+static UhsInfo i_gc_code = { 1006, TAG_FUN, 0, 1, "test-gc-code" };
+static W f_gc_code[1] = { (W)&i_gc_code };
+extern W uhs_fun_sumPacked[], uhs_fun_productPacked[], uhs_fun_countPacked[], uhs_fun_foldPacked[];
 static UhsInfo i_pair = { 0, 7, 2, 2, "test-pair" };
 static UhsInfo i_false = { 0, 4, 0, 0, "False" };
 static UhsInfo i_true = { 0, 5, 0, 0, "True" };
@@ -51,6 +54,13 @@ W uhs_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
       uhs_gc(rt);
       rt->ar[0] = rt->ar[1] = rt->ar[2] = 0;
       return (W)f_sum3;
+    case 1006: {
+      W item = argv[0];
+      if (argc != 1 || !UHS_ISIMM(item)) uhs_die("expected packed item");
+      memset(rt->ar,0,sizeof rt->ar);
+      uhs_gc(rt);
+      return UHS_MKINT(item >> 2);
+    }
     default:
       uhs_die("bad generated label");
       return 0;
@@ -173,6 +183,53 @@ static void check_strings(UhsRT *rt) {
     }
   }
   rt->roots = root.next;
+}
+
+static int byte_calls;
+static uint64_t byte_code(UhsRT *rt, uint64_t x) {
+  (void)rt;
+  ++byte_calls;
+  return x;
+}
+
+static uint64_t byte_even(UhsRT *rt, uint64_t x) {
+  return byte_code(rt,x) % 2 == 0;
+}
+
+/* The callback collects on every element, after clobbering the argument
+   registers. Only the consumer keeps the packed owner alive. */
+static void check_packed_folds(UhsRT *rt) {
+  static const UhsByteMap maps[] = {{f_gc_code,byte_code,0},{f_even,byte_even,1},{NULL,NULL,0}};
+  uhs_register_byte_maps(maps);
+  const uint32_t chars[] = {'x',0,0x3bb,0x20ac,0x1f680};
+  W text = apply1(rt,uhs_builtin("textPack"),uhs_mk_chars(rt,chars,5));
+  rt->ar[0] = (W)f_gc_code;
+  rt->ar[1] = text;
+  size_t before = rt->alloced;
+  W result = uhs_call_known(rt,(W)uhs_fun_sumPacked,2);
+  check(as_int(rt,result) == 'x'+0x3bb+0x20ac+0x1f680,"packed scalar sum across GC");
+  check(rt->alloced == before,"packed sum allocated a spine");
+  check(byte_calls == 0,"byte worker entered on Unicode text");
+
+  text = apply1(rt,uhs_builtin("textPack"),uhs_mk_chars(rt,chars,5));
+  W bytes = apply1(rt,uhs_builtin("encodeUtf8"),text);
+  W slice = apply2(rt,uhs_builtin("bytesDrop"),UHS_MKINT(3),bytes);
+  rt->ar[0] = uhs_builtin("+");
+  rt->ar[1] = UHS_MKINT(7);
+  rt->ar[2] = (W)f_gc_code;
+  rt->ar[3] = slice;
+  result = uhs_call_known(rt,(W)uhs_fun_foldPacked,4);
+  check(as_int(rt,result) == 7+0xbb+0xe2+0x82+0xac+0xf0+0x9f+0x9a+0x80,"packed byte fold across GC");
+
+  W xs = apply2(rt,uhs_builtin("enumFromTo"),UHS_MKINT(2),UHS_MKINT(4));
+  bytes = apply1(rt,uhs_builtin("bytesPack"),xs);
+  UhsRoot owner = {&bytes,rt->roots};
+  rt->roots = &owner;
+  check(as_int(rt,apply2(rt,(W)uhs_fun_productPacked,(W)f_gc_code,bytes)) == 24,"packed product");
+  check(as_int(rt,apply2(rt,(W)uhs_fun_countPacked,(W)f_even,bytes)) == 2,"packed predicate");
+  check(byte_calls == 6,"byte worker dispatch");
+  rt->roots = owner.next;
+  uhs_register_byte_maps(NULL);
 }
 
 /* With a low large-space threshold, force several growth steps and then
@@ -410,6 +467,7 @@ int main(int argc, char **argv) {
   check(as_int(rt, list_head(rt, list)) == 1, "root survives explicit GC");
 
   rt->roots = 0;
+  check_packed_folds(rt);
   check_strings(rt);
   check_survivors(rt);
   puts("runtime_direct_test: ok");

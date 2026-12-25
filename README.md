@@ -53,6 +53,10 @@ When the step needs both `Int` arguments in a known order, the runtime can
 keep the accumulator unboxed from the first accepted element onward.
 For a directly consumed recursive list, the optimizer can also move the
 fold into the producer's loop and avoid allocating the input list itself.
+For example, `sum (map score (B.unpack bytes))` with an `Int` result can
+read the bytes of a `ByteString` slice directly. The same optimization
+reads Unicode characters from `Text`. It also applies to filtered counts
+and strict left folds, keeping mapped values lazy if the step can ignore them.
 
 Three rules explain much of the code:
 

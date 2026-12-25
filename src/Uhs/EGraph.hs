@@ -207,11 +207,20 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       _ -> []
     specialize _ _ = []
     templates = indexNames (concatMap template binds)
-    -- Only primitive producers and exact aliases have a known size operation.
-    -- In particular a user-defined Show method need not inspect its argument.
+    -- Size primitive and whether the producer unpacks an immutable view.
+    -- Follow only exact aliases; e.g. a user Show method can ignore its input.
     measures = indexNames (native ++ [(n,k) | Bind n (Var f) <- binds,Just k <- [lookup f native]])
-      where native = [("show","\0shownLength"),("\0io:textUnpack","\0io:textLength"),
-                      ("\0io:bytesUnpack","\0io:bytesLength")]
+      where native = [("show",("\0shownLength",False)),("\0io:textUnpack",("\0io:textLength",True)),
+                      ("\0io:bytesUnpack",("\0io:bytesLength",True))]
+    -- Only bypass an unpack on the consumer's own spine. A shared list
+    -- stays shared, even if its producer has a known size operation.
+    unpacked (App (Var f) x) | Just (_,True) <- findName f measures = [x]
+    unpacked _ = []
+    mapped (App (App (Var "map") f) xs) = [(f,x) | x <- unpacked xs]
+    mapped xs = [(Var "id",x) | x <- unpacked xs]
+    packedFold step seed (App (App (Var "filter") p) xs) =
+      [call4 "\0filterPacked" step seed p x | x <- unpacked xs]
+    packedFold step seed xs = [call4 "\0foldPacked" step seed f x | (f,x) <- mapped xs]
     folds = indexNames [(n,order) | Bind n fun <- binds,Just order <- [strictFold n fun]]
     stream = producerFold types binds expand
     -- Unlike general inlining, stream substitution only receives fresh
@@ -278,7 +287,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
             defs = [Bind n (opt scope (share n rhs)) | Bind n rhs <- bounds ++ bs]
             result = opt scope body
             used = freeVarsExpr result ++ concatMap (\(Bind _ e) -> freeVarsExpr e) defs
-            size n (App (Var f) x) | Just k <- findName f measures,not (n `elem` used) = App (Var k) x
+            size n (App (Var f) x) | Just (k,_) <- findName f measures,not (n `elem` used) = App (Var k) x
             size n _ = App (Var "length") (Var n)
             sizes = [Bind w (size n rhs) | Bind n rhs <- defs,Just (Measured w) <- [lookup n widths]]
         in liveLet (if null widths then defs else defs ++ sizes) result
@@ -343,7 +352,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
               App (App (Var op) transform) input | op == "filter" || op == "map" ->
                 [call4 (if op == "filter" then "\0foldFilter" else "\0foldMap") step seed transform input]
               _ -> []
-        in [loop | Just loop <- [stream step seed source]] ++ boxed
+        in [loop | Just loop <- [stream step seed source]] ++ packedFold step seed source ++ boxed
     fuse env (App (Var f) xs) seed =
       [rangeUse view skip step [seed] | Just step <- [findName f reducers],(view,skip) <- range env xs]
     fuse env (Var "length") (Var n) = [Var w | Just (Measured w) <- [lookup n env]]
@@ -362,11 +371,12 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       [(view,max 0 k) | Just (RangeView view) <- [lookup n env]]
     range _ e = [(view,0) | Just view <- [rangeMap e]]
     consumer (Var "length") (App (Var "reverse") xs) = [App (Var "length") xs]
-    consumer (Var "length") (App (Var f) x) = [App (Var k) x | Just k <- [findName f measures]]
+    consumer (Var "length") (App (Var f) x) = [App (Var k) x | Just (k,_) <- [findName f measures]]
     consumer (Var "length") (App (App (Var "map") _) xs) = [App (Var "length") xs]
     consumer (Var "length") (App (App (Var "filter") p) xs) = [call "\0countIf" p xs]
     consumer (Var "length") (App (App (Var "concatMap") f) xs) = [call "\0flatLength" f xs]
     consumer (App (Var "\0countIf") p) (App (App (Var "concatMap") f) xs) = [App (call "\0flatCount" p f) xs]
+    consumer (App (Var "\0countIf") p) xs = [call "\0countPacked" p x | x <- unpacked xs]
     consumer (Var f) (App (App (Var g) n) xs)
       | lookup f prelude == Just "last" && lookup g prelude == Just "take" = [call "\0lastTake" n xs]
     consumer (Var "length") (App (App (Var "enumFromTo") a) b) = [call "\0rangeLength" a b]
@@ -384,6 +394,14 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     consumer (App (App (Var "foldr") (Var "+")) z)
           (App (App (Var "map") f) (App (App (Var "enumFromTo") a) b)) =
       [call "+" total z | total <- App (call "\0sumMapRange" f a) b : sums f a b]
+    -- Only the machine Int operations are associative here. As in foldr's
+    -- runtime loop, consume mapped items in order and demand the seed last.
+    consumer (App (App (Var "foldr") (Var op)) z) xs | op == "+" || op == "*" =
+      [call op (call (if op == "+" then "\0sumPacked" else "\0productPacked") f x) z | (f,x) <- mapped xs]
+    -- The library foldl' has a hidden Foldable conversion. Only the exact
+    -- list dictionary lets the packed cursor replace the converted spine.
+    consumer (App (App (App (Var k) (Var "id")) step) z) xs | lookup k prelude == Just "foldl'" =
+      packedFold step z xs
     consumer _ _ = []
     rules (Var "id") x = [x]
     rules (Var "not") (App (Var "not") x) = [x]

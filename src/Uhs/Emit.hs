@@ -84,6 +84,7 @@ emitModule mainName (LModule closures _ constructors) =
           let invoke = emitInvoke (map fst functions)
                 [lbl | (lbl, ConInfo _ _ arity _) <- values, arity > 0]
               registrations = (if atId False 0 live then foldSteps functions else "") ++
+                (if atId False 1 live then byteMaps functions else "") ++
                 foldDemands functions ++ concatMap registerTop functions
               mainCode = emitMain mainLabel registrations
               prototypes = [workerSignature lbl (length params) ++ ";\n"
@@ -103,9 +104,11 @@ reachable :: ModEnv -> String -> Index Bool
 reachable env mainName = visit Vacant [mainName]
   where
     visit seen [] = seen
-    -- Generated labels start at 1000. Reserve index 0 for use of the
-    -- fused fold primitives so unrelated programs need no reducer table.
-    visit seen (n:rest) | n == "\0foldFilter" || n == "\0foldMap" = visit (putId 0 True seen) rest
+    -- Generated labels start at 1000. Only link a callback table if the
+    -- program uses a primitive that can dispatch through it.
+    visit seen (n@('\0':_):rest)
+      | Just _ <- lookup n foldBuiltins = visit (putId 0 True seen) rest
+      | Just _ <- lookup n reductionBuiltins = visit (putId 1 True seen) rest
     visit seen (name:rest) = case findName name (closureTable env) of
       Just (lbl,LClosure _ _ _ _ body) ->
         if atId False lbl seen then visit seen rest
@@ -206,16 +209,24 @@ foldDemands functions =
     forces (PForce _) = True
     forces _ = False
 
--- A compact list, not a sparse table indexed by every closure in the
--- program. Lookup is once per nonempty fold, outside the hot loop.
-foldSteps :: [(Int,LClosure)] -> String
-foldSteps functions = case take 64 entries of
+-- Each table holds a bounded set of closed workers. The runtime checks
+-- the exact function value once, outside the loop.
+workerTable :: String -> String -> [(Int,Bool)] -> String
+workerTable ty name entries = case take 64 entries of
   [] -> ""
-  xs -> "  static const UhsFoldStep steps[] = {\n" ++ concat xs ++
-        "    {NULL,NULL,0}};\n  uhs_register_fold_steps(steps);\n"
-  where
-    entries = ["    {" ++ nodeName lbl ++ ",k" ++ show lbl ++ (if itemFirst then ",1},\n" else ",0},\n") |
-      (lbl,LClosure _ LFun [] [_,_] (LWorker False w _)) <- functions,Just itemFirst <- [foldOrder w]]
+  xs -> "  static const " ++ ty ++ " " ++ name ++ "[] = {\n" ++ concatMap entry xs ++
+        "    {NULL,NULL,0}};\n  uhs_register_" ++ name ++ "(" ++ name ++ ");\n"
+  where entry (lbl,flag) = "    {" ++ nodeName lbl ++ ",k" ++ show lbl ++ (if flag then ",1},\n" else ",0},\n")
+
+foldSteps :: [(Int,LClosure)] -> String
+foldSteps functions = workerTable "UhsFoldStep" "fold_steps"
+  [(lbl,itemFirst) | (lbl,LClosure _ LFun [] [_,_] (LWorker False w _)) <- functions,
+                     Just itemFirst <- [foldOrder w]]
+
+byteMaps :: [(Int,LClosure)] -> String
+byteMaps functions = workerTable "UhsByteMap" "byte_maps"
+  [(lbl,predicate) | (lbl,LClosure _ LFun [] [_] (LWorker predicate w _)) <- functions,
+                     null (workerRefs w)]
 
 emitMain :: Int -> String -> String
 emitMain mainLabel registrations = unlines
@@ -1063,6 +1074,13 @@ literalCheck scrut failure literal =
 
 -- Runtime builtin registry names --------------------------------------------
 
+foldBuiltins, reductionBuiltins :: [(String, (String, Int))]
+foldBuiltins =
+  [ ("\0foldFilter",("foldFilter",4)), ("\0foldMap",("foldMap",4))
+  , ("\0foldPacked",("foldPacked",4)), ("\0filterPacked",("filterPacked",4)) ]
+reductionBuiltins =
+  [ ("\0sumPacked",("sumPacked",2)), ("\0productPacked",("productPacked",2)), ("\0countPacked",("countPacked",2)) ]
+
 fastBuiltins :: [(String, (String, Int))]
 fastBuiltins =
   [ ("\0showAs",("showAs",2)), ("\0shownLength",("shownLength",1))
@@ -1070,7 +1088,6 @@ fastBuiltins =
   , ("\0sumMapRange", ("sumMapRange",3))
   , ("\0countIf",("countIf",2)), ("\0flatCount",("flatCount",3))
   , ("\0flatLength",("flatLength",2)), ("\0lastTake",("lastTake",2))
-  , ("\0foldFilter",("foldFilter",4)), ("\0foldMap",("foldMap",4))
   , ("round",("round",1)), ("intToFloat",("intToFloat",1))
   , ("num+",("numAdd",2)), ("num-",("numSub",2)), ("num*",("numMul",2)), ("num^",("numPow",2))
   , ("plusPtr",("plusPtr",2)), ("castPtr",("castPtr",1)), ("peekDouble",("peekDouble",1))
@@ -1084,7 +1101,7 @@ fastBuiltins =
   , ("div", ("div",2)), ("mod", ("mod",2)), ("concatMap", ("concatmap",2))
   , ("foldr", ("foldr",3)), (".", ("compose",3)), ("$", ("apply",2))
   , ("show", ("show",1)), ("length", ("length",1)), ("not", ("not",1))
-  , (">>=", ("bind",2)), (">>", ("then",2)), ("print", ("print",1)) ]
+  , (">>=", ("bind",2)), (">>", ("then",2)), ("print", ("print",1)) ] ++ foldBuiltins ++ reductionBuiltins
 
 builtinNames :: [String]
 builtinNames =

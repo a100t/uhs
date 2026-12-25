@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,180,497-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,217,273-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
 programs and 80 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 164 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 165 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,39 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Measuring rendered and packed values without building a list
+### Folding packed bytes and text directly
+
+`EGraph` recognizes unshared applications of the native unpackers and
+their exact aliases. Machine `Int` sums and products (including mapped
+inputs) consume items from left to right and demand the `foldr` seed last.
+Filtered counts, proved strict loops and the library `foldl'` with the
+identity list conversion can also use packed inputs. A strict update can
+ignore a mapped value, so the existing lazy step path remains available.
+
+The runtime roots the view while a cursor reads its immutable block. A
+byte slice can start inside a UTF-8 sequence; only text decodes scalars.
+Byte reductions can look up a closed, call-free unary worker by exact
+closure and result kind in a table of at most 64 entries. Rebuild the
+split object with `./build runtime` for these entry points. `PackedFolds`
+covers slices, Unicode boundaries, overflow, exceptions and shared lists.
+The direct C test collects during callbacks and checks worker selection.
+The GHC-built compiler reproduced the seed. Unmodified Koka 3.2.2 built,
+ran the native and Node examples and rejected the broken annotation.
+
+`ByteWindows` at `z`, `d46530d` vs this version: 2,462,494 to 30,178 cells,
+59,133,920 to 758,336 managed bytes, 634,108 to 21,452 reservations, 28 to
+zero collections. With module and runtime at `-Os`, 12 rotating runs
+including process startup gave medians of 121.08 ms before, 52.44 ms with
+the cursor alone and 18.78 ms with byte workers. GHC 9.8.4 `-O2` took
+34.17 ms. All four builds agreed at `!`, `T` and `z`.
+
+On identical current sources, instrumented self-emission allocated
+6,603,399,560 bytes before and 6,574,870,400 after. Peak working set rose
+from 244.4 to 245.3 MiB and elapsed time from 53.91 to 57.77 s in one pair.
+The release compiler measured 4,803,584 bytes, 54.62 s and 244.2 MiB peak;
+`src` contains 11,607 Haskell lines.
+
+### Measuring rendered and packed values without building a list (`d46530d`)
 
 `EGraph` can replace `length` applied to primitive `show`, `Text.unpack`
 or `ByteString.unpack` with the corresponding size operation. It follows
