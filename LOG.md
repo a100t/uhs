@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,162,402-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,165,811-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 82 optimized
 programs and 81 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 168 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 169 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,38 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Strict library folds over lists
+### Batching already-constructed list cells
+
+`rt/rt.c` now reserves space for up to 16 cons cells in append, eight
+cells with separate delayed heads in map, and 256 cells in reverse. A
+bounded scan stops at any tail that is not already a cons, including an
+indirection. Filter still checks one item at a time. After a reservation
+the runtime reloads the rooted source before copying fields. The direct C
+test forces collection at the reservation, retains an interior mapped
+head and checks that it is evaluated just once. `ReadySpines` covers lazy
+exceptions, cyclic lists, Unicode and the batch boundaries. Rebuild the
+split runtime with `./build runtime` to pick up the change.
+
+Linking the same `2810a13` compiler module against the old and new
+instrumented runtimes produced identical C for current sources. Managed
+allocation fell from 5,586,838,928 to 5,125,724,304 bytes, reservations
+from 154,944,664 to 134,881,549, and bytes copied by GC from 6,407,467,336
+to 5,734,989,440. Three alternating runs of each release compiler gave
+median self-emission times of 46.823 vs 45.735 s and median peak working
+sets of 244.9 vs 246.0 MiB. The executable grew from 4,791,296 to 4,793,856
+bytes. The GHC-built compiler reproduced the seed. Unmodified Koka 3.2.2
+passed native, Node and diagnostic checks.
+
+`LinePieces` at `z` used 67,080,192 vs 57,473,592 managed bytes and
+1,875,371 vs 1,000,125 reservations. Less allocation does not guarantee
+lower peak memory: at `T` the final semispace grew from 16 to 32 MiB and
+GC copied 62,572,432 vs 79,042,624 bytes. `MergeSort` at `z` used 992,407
+cells and 25,582,104 bytes in both builds. Twelve rotating runs at `z`,
+including startup (old/new `-Os`, GHC 9.8.4 `-O2`), gave median times of
+392.29/332.57/117.26 ms for `LinePieces` and 177.50/178.51/70.54 ms for
+`MergeSort`. All three builds agreed at `!`, `T` and `z`.
+
+### Strict library folds over lists (`2810a13`)
 
 `Data.List.foldl'` with the identity list conversion can now use the same
 map, filter and recursive producer rules as a proved strict loop. A shared

@@ -532,6 +532,12 @@ static W *uhs_list_space(UhsRT *rt, size_t extra_words, size_t extra_cells) {
   return p;
 }
 
+/* Nonempty runs of cons cells and two-field list thunks have a uniform
+   three-word layout. Only enumeration tails can have a different size. */
+static W *uhs_list_cells(UhsRT *rt, size_t count) {
+  return uhs_list_space(rt,3*(count-1),count-1);
+}
+
 /* The input is stable native storage, or a view whose owner the caller
    roots. Only the suffix is a managed pointer across reservations. Do not
    inspect it: it may be the next lazy read on an open handle. */
@@ -541,7 +547,7 @@ static W uhs_prepend_units(UhsRT *rt, const void *src, size_t count, enum UhsUni
   uhs_push_root(rt,&root,&tail);
   while (count) {
     size_t n = count > 256 ? 256 : count;
-    W *base = uhs_list_space(rt,3*(n-1),n-1);
+    W *base = uhs_list_cells(rt,n);
     while (n) {
       --count;
       uint32_t c = kind == UHS_SCALARS ? ((const uint32_t *)src)[count]
@@ -1944,6 +1950,22 @@ static int uhs_equal(UhsRT *rt, W a, W b) {
 
 /* ---------------- lazy list implementations ---------------- */
 
+/* The first cons is known. Only look at direct constructor headers: an
+   indirection, suspended tail or black hole ends the run. The bound also
+   handles cyclic lists. No source pointer escapes across the reservation. */
+static size_t uhs_cons_run(W xs, size_t limit, int *last) {
+  size_t n = 1;
+  for (;;) {
+    xs = ((W *)xs)[2];
+    int tag = xs && UHS_ISPTR(xs) ? uhs_info_at((W *)xs)->tag : -1;
+    if (tag != 2 || n == limit) {
+      *last = tag == 3;
+      return n;
+    }
+    ++n;
+  }
+}
+
 static W uhs_list_step(UhsRT *rt, UhsInfo *op, W xs, W arg) {
   W s[] = {xs,arg};
   UhsFrame frame = {rt->frames,s,2};
@@ -1959,27 +1981,34 @@ static W uhs_list_step(UhsRT *rt, UhsInfo *op, W xs, W arg) {
     if (append || map || uhs_expect_bool(rt,uhs_apply(rt,s[1],((W *)s[0])[1]))) break;
     s[0] = ((W *)s[0])[2];
   }
-  /* Only skip the tail thunk when [] is already visible. */
-  W tail = ((W *)s[0])[2];
-  int last = tail && UHS_ISPTR(tail) && uhs_info_at((W *)tail)->tag == 3;
-  size_t extra = map + !last;
-  W *p = uhs_list_space(rt,3*extra,extra);
-  W *src = (W *)s[0];
-  p[1] = src[1];
-  if (map) {
-    p[1] = (W)(p+3);
-    p[3] = (W)&uhs_info_h_apply; p[4] = s[1]; p[5] = src[1];
+  /* At most 16 output nodes plus one continuation. Map still delays each
+     head independently. Filter must ask its predicate before copying more. */
+  int last;
+  size_t n = uhs_cons_run(s[0],append ? 16 : map ? 8 : 1,&last);
+  size_t stride = map ? 6 : 3;
+  W *base = uhs_list_cells(rt,n * (1 + map) + !last);
+  /* The reservation can move the whole source. Reload the cursor now,
+     then initialize every header and field without another allocation. */
+  W cursor = s[0];
+  W *p = base;
+  for (size_t i = 0; i < n; ++i) {
+    W *src = (W *)cursor;
+    p[0] = (W)&uhs_info_cons2;
+    if (map) {
+      p[1] = (W)(p+3);
+      p[3] = (W)&uhs_info_h_apply; p[4] = s[1]; p[5] = src[1];
+    } else p[1] = src[1];
+    cursor = src[2];
+    p[2] = last && i+1 == n ? (append ? s[1] : UHS_NIL) : (W)(p+stride);
+    p += stride;
   }
-  if (last) p[2] = append ? s[1] : UHS_NIL;
-  else {
-    W *rest = p + (map ? 6 : 3);
-    p[2] = (W)rest;
-    rest[0] = (W)op;
-    rest[1] = append ? src[2] : s[1];
-    rest[2] = append ? s[1] : src[2];
+  if (!last) {
+    p[0] = (W)op;
+    p[1] = append ? cursor : s[1];
+    p[2] = append ? s[1] : cursor;
   }
   rt->frames = frame.next;
-  return (W)p;
+  return (W)base;
 }
 
 static W uhs_b_append(UhsRT *rt, W xs, W ys) { return uhs_list_step(rt,&uhs_info_h_append,xs,ys); }
@@ -2292,8 +2321,18 @@ static W uhs_b_reverse(UhsRT *rt, W xs) {
     info = uhs_info_at((W *)xs);
     if (info->tag == 3) break;
     if (info->tag != 2) uhs_die("reverse: expected list");
-    acc = uhs_mk_cons(rt, ((W *)xs)[1], acc);
-    xs = ((W *)xs)[2];
+    int last;
+    size_t n = uhs_cons_run(xs,256,&last);
+    W *p = uhs_list_cells(rt,n);
+    for (size_t i = 0; i < n; ++i) {
+      p[0] = (W)&uhs_info_cons2;
+      p[1] = ((W *)xs)[1];
+      p[2] = acc;
+      acc = (W)p;
+      xs = ((W *)xs)[2];
+      p += 3;
+    }
+    if (last) break;
   }
   uhs_pop_root(rt, &ra);
   uhs_pop_root(rt, &rx);

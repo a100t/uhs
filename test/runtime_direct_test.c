@@ -24,7 +24,7 @@ static UhsInfo i_true = { 0, 5, 0, 0, "True" };
 static W false_node[1] = { (W)&i_false };
 static W true_node[1] = { (W)&i_true };
 
-static int thunk_entries;
+static int thunk_entries, code_entries;
 
 void uhs_scan_frames(UhsRT *rt, void (*visit)(W *)) {
   (void)rt;
@@ -58,6 +58,7 @@ W uhs_invoke(UhsRT *rt, int label, W node, int argc, W *argv) {
     case 1006: {
       W item = argv[0];
       if (argc != 1 || !UHS_ISIMM(item)) uhs_die("expected packed item");
+      ++code_entries;
       memset(rt->ar,0,sizeof rt->ar);
       uhs_gc(rt);
       return UHS_MKINT(item >> 2);
@@ -198,6 +199,48 @@ static void check_strings(UhsRT *rt) {
   }
   check(xs == suffix,"appended suffix identity");
   rt->roots = root.next;
+}
+
+/* Force GC while creating the result, then keep only a suffix and one
+   suspended mapped head. Interior cells must be movable independently. */
+static void check_list_runs(UhsRT *rt) {
+  uint32_t chars[513];
+  for (size_t i = 0; i < 513; ++i) chars[i] = 0x10000u + (uint32_t)i;
+  W s[4] = {0};
+  UhsFrame frame = {rt->frames,s,4};
+  rt->frames = &frame;
+  s[0] = uhs_mk_chars(rt,chars,513);
+  s[1] = uhs_mk_string(rt,"end");
+  while (rt->hpLim - rt->hp >= 3) (void)uhs_mk_cons(rt,UHS_MKINT(0),uhs_mk_nil(rt));
+  rt->ar[0] = s[0]; rt->ar[1] = s[1];
+  size_t before = rt->alloced;
+  s[2] = uhs_call_known(rt,uhs_builtin("++"),2);
+  s[0] = 0;
+  for (size_t i = 0; i < 513; ++i) {
+    if (i % 37 == 0) uhs_gc(rt);
+    check(list_head(rt,s[2]) == UHS_MKCHAR(chars[i]),"append run order");
+    s[2] = list_tail(rt,s[2]);
+  }
+  check(s[2] == s[1],"append shares suffix");
+  check(rt->alloced - before < 4*513,"append allocated a thunk for every tail");
+
+  s[0] = uhs_mk_chars(rt,chars,513);
+  int calls = code_entries;
+  s[2] = apply2(rt,uhs_builtin("map"),(W)f_gc_code,s[0]);
+  s[0] = 0;
+  s[3] = list_head(rt,s[2]);
+  s[2] = list_tail(rt,s[2]);
+  s[2] = apply1(rt,uhs_builtin("reverse"),s[2]);
+  uhs_gc(rt);
+  check(code_entries == calls,"spine traversal entered mapper");
+  for (size_t i = 512; i > 0; --i) {
+    check(as_int(rt,list_head(rt,s[2])) == chars[i],"mapped head across GC");
+    s[2] = list_tail(rt,s[2]);
+  }
+  check(s[2] == uhs_mk_nil(rt),"reverse run tail");
+  check(as_int(rt,s[3]) == chars[0] && as_int(rt,s[3]) == chars[0],"escaped mapped head");
+  check(code_entries == calls + 513,"mapper sharing");
+  rt->frames = frame.next;
 }
 
 static int byte_calls;
@@ -500,6 +543,7 @@ int main(int argc, char **argv) {
   check_packed_folds(rt);
   check_list_fold(rt);
   check_strings(rt);
+  check_list_runs(rt);
   check_survivors(rt);
   puts("runtime_direct_test: ok");
   return 0;
