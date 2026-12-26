@@ -102,6 +102,9 @@ price (Apply f x) = Choice (cost f + cost x + charge (extract f)) (App (extract 
     -- register arithmetic. An application spine pays the call charge once.
     charge (Var op) | take 6 op == "\0fold:" || op `elem` ["\0polyRange","\0periodicSum"] = 1
                     | op `elem` ["+","-","*","==","/=","<",">","<=",">=","&&","||"] = 1
+                    -- An identity map here is a direct list scan. Prefer it
+                    -- to the equally long library call with its local loop.
+                    | op == "\0foldMap" = 10
                     | op `elem` ["map","foldr","enumFromTo","length"] = 30
                     | otherwise = 12
     charge _ = 1
@@ -221,6 +224,20 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     packedFold step seed (App (App (Var "filter") p) xs) =
       [call4 "\0filterPacked" step seed p x | x <- unpacked xs]
     packedFold step seed xs = [call4 "\0foldPacked" step seed f x | (f,x) <- mapped xs]
+    -- Only an unshared application spine is consumed here. A variable
+    -- names the original list, which may have other readers.
+    foldInputs step seed source = packedFold step seed source ++ case source of
+      App (App (Var "filter") p) xs -> [call4 "\0foldFilter" step seed p xs]
+      App (App (Var "map") f) xs -> [call4 "\0foldMap" step seed f xs]
+      _ -> [call4 "\0foldMap" step seed (Var "id") source]
+    -- The library forces the initial accumulator before the first update,
+    -- whereas a user-written result-strict loop may discard it. Reuse the
+    -- loop only if the seed is a value or the primitive forces it first.
+    seedSafe _ (Lit _) = True
+    seedSafe _ (Lam _ _) = True
+    seedSafe _ (Var n) | Just (ConInfo _ _ 0 _) <- findName n constructors = True
+    seedSafe (Var op) _ = op `elem` ["+","-","*"]
+    seedSafe _ _ = False
     folds = indexNames [(n,order) | Bind n fun <- binds,Just order <- [strictFold n fun]]
     stream = producerFold types binds expand
     -- Unlike general inlining, stream substitution only receives fresh
@@ -339,10 +356,13 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       let (c,g1) = build env fuel e g
           (cs,g2) = alternatives env fuel es g1
       in (c:cs,g2)
-    -- Only an unshared application spine is consumed here. The source,
-    -- callback and seed still pass through ordinary lazy argument lowering.
     fuse _ (App (Var "++") (App (Var "show") value)) rest = [call "shows" value rest]
     fuse _ (App (Var "++") xs) rest = [e | Just e <- [prefix 8 xs rest]]
+    -- Library foldl' takes a hidden Foldable conversion. Only the exact
+    -- list dictionary may bypass it. The library and proved loops share
+    -- the same bounded producer and scalar-step checks.
+    fuse _ (App (App (App (Var k) (Var "id")) step) seed) xs | lookup k prelude == Just "foldl'" =
+      [loop | Just loop <- [stream step seed xs]]
     fuse _ (App (App (Var f) a) b) c = case findName f folds of
       Nothing -> []
       Just (i,j,k) ->
@@ -350,11 +370,7 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
             step = args !! i
             seed = args !! j
             source = args !! k
-            boxed = case source of
-              App (App (Var op) transform) input | op == "filter" || op == "map" ->
-                [call4 (if op == "filter" then "\0foldFilter" else "\0foldMap") step seed transform input]
-              _ -> []
-        in [loop | Just loop <- [stream step seed source]] ++ packedFold step seed source ++ boxed
+        in [loop | Just loop <- [stream step seed source]] ++ foldInputs step seed source
     fuse env (App (Var f) xs) seed =
       [rangeUse view skip step [seed] | Just step <- [findName f reducers],(view,skip) <- range env xs]
     fuse env (Var "length") (Var n) = [Var w | Just (Measured w) <- [lookup n env]]
@@ -405,10 +421,9 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     -- runtime loop, consume mapped items in order and demand the seed last.
     consumer (App (App (Var "foldr") (Var op)) z) xs | op == "+" || op == "*" =
       [call op (call (if op == "+" then "\0sumPacked" else "\0productPacked") f x) z | (f,x) <- mapped xs]
-    -- The library foldl' has a hidden Foldable conversion. Only the exact
-    -- list dictionary lets the packed cursor replace the converted spine.
-    consumer (App (App (App (Var k) (Var "id")) step) z) xs | lookup k prelude == Just "foldl'" =
-      packedFold step z xs
+    consumer (App (App (App (Var k) (Var "id")) step) z) xs
+      | lookup k prelude == Just "foldl'", seedSafe step z =
+      foldInputs step z xs
     consumer _ _ = []
     rules (Var "id") x = [x]
     rules (Var "not") (App (Var "not") x) = [x]

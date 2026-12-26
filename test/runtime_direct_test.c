@@ -17,6 +17,7 @@ static UhsInfo i_gc_fun = { 1005, TAG_THUNK, 0, 0, "test-gc-function" };
 static UhsInfo i_gc_code = { 1006, TAG_FUN, 0, 1, "test-gc-code" };
 static W f_gc_code[1] = { (W)&i_gc_code };
 extern W uhs_fun_sumPacked[], uhs_fun_productPacked[], uhs_fun_countPacked[], uhs_fun_foldPacked[];
+extern W uhs_fun_foldMap[];
 static UhsInfo i_pair = { 0, 7, 2, 2, "test-pair" };
 static UhsInfo i_false = { 0, 4, 0, 0, "False" };
 static UhsInfo i_true = { 0, 5, 0, 0, "True" };
@@ -244,6 +245,21 @@ static void check_packed_folds(UhsRT *rt) {
   check(byte_calls == 6,"byte worker dispatch");
   rt->roots = owner.next;
   uhs_register_byte_maps(NULL);
+}
+
+/* An overflowing intermediate would require a box if materialized. The
+   mapper moves the remaining spine and clears the registers at every step. */
+static void check_list_fold(UhsRT *rt) {
+  W xs = uhs_mk_string(rt,"abc");
+  rt->ar[3] = xs;
+  rt->ar[1] = uhs_mk_int(rt,INT64_MAX);
+  rt->ar[0] = uhs_builtin("*");
+  rt->ar[2] = (W)f_gc_code;
+  size_t before = rt->alloced;
+  W result = uhs_call_known(rt,(W)uhs_fun_foldMap,4);
+  /* (2^63-1) times an even number wraps to its negation. */
+  check(as_int(rt,result) == -'a'*'b'*'c',"strict product across GC");
+  check(rt->alloced == before,"strict product boxed an intermediate");
 }
 
 /* With a low large-space threshold, force several growth steps and then
@@ -482,6 +498,7 @@ int main(int argc, char **argv) {
 
   rt->roots = 0;
   check_packed_folds(rt);
+  check_list_fold(rt);
   check_strings(rt);
   check_survivors(rt);
   puts("runtime_direct_test: ok");

@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,151,512-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,162,402-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
-tests passed. The C-built compiler passed 13 diagnostics, 81 optimized
-programs and 80 unoptimized programs under GC stress. Only `Fusion` is
+tests passed. The C-built compiler passed 13 diagnostics, 82 optimized
+programs and 81 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 167 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 168 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,43 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Strict results of case expressions
+### Strict library folds over lists
+
+`Data.List.foldl'` with the identity list conversion can now use the same
+map, filter and recursive producer rules as a proved strict loop. A shared
+input stays shared. The runtime recognizes the exact machine `+`, `-` and
+`*` closures on the first accepted item and keeps the accumulator unboxed.
+For a strict scalar step, `ord` and `fromEnum` on an immediate character
+can supply its code directly. The direct C test moves the list on every
+update and checks that an overflowing intermediate never needs a box.
+
+`LibraryFolds` exposed a bug in both modes: the expression
+`foldl' (\_ x -> x) undefined [4]` returned 4. The library now demands
+the seed before the first step.
+A user-written loop that forces only its updates may discard the seed, so
+fusion requires a known seed value or an operation demanding it first.
+`FoldOrder` pins the order when two pure exceptions compete. GHC 9.8.4
+printed 17,23,29,17 at `-O0` and 23,17,17,17 at `-O2`; both UHS modes
+give the former. Single-fault cases are checked against GHC in the matrix.
+
+`Index.nameHash` uses a strict fold over character codes. The bucket
+calculation and full name comparisons are unchanged. For `--emit-module`
+on identical current compiler sources, `1841f11` vs this version allocated
+6,403,218,360 vs 5,586,191,600 bytes, copied 7,242,544,144 vs 6,401,969,136
+bytes and made 298 vs 271 collections. Three alternating release runs
+gave medians of 55.400 vs 46.948 s and 244.6 vs 244.4 MiB peak working
+set. The compiler grew from 4,785,664 to 4,791,296 bytes; `src` contains
+11,654 Haskell lines. The GHC-built compiler reproduced the seed. Koka
+3.2.2 built unmodified and passed native, Node and diagnostic checks.
+
+`ReadingTotals` at `z` went from 898,281 to 439,230 cells and 22,437,120
+to 11,419,896 managed bytes. Medians across 12 rotating runs including
+startup (module and runtime `-Os`) were 158.10 vs 100.14 ms; GHC 9.8.4
+`-O2` took 61.80 ms. `Selection` retained the same generated code and
+150,118 cells; medians were 48.49 vs 49.83 ms and GHC 50.80 ms. All
+three builds agreed for each workload at `!`, `T` and `z`.
+
+### Strict results of case expressions (`1841f11`)
 
 When a caller demands a match result, `Core.convertMatch` passes that
 demand to the selected body or successful guard. This lets the existing

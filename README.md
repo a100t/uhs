@@ -49,6 +49,8 @@ also check the identity of a runtime-selected callback and use its scalar
 entry. `Kernel.hs` handles explicit strict loops, and `Fusion.hs` checks
 when a producer and consumer can share a loop. For example, a strict fold
 over `filter` can skip rejected elements without building a second list.
+The same rules apply to `Data.List.foldl'` when the compiler can prove
+that the initial accumulator will be evaluated in the right order.
 When the step needs both `Int` arguments in a known order, the runtime can
 keep the accumulator unboxed from the first accepted element onward.
 For a directly consumed recursive list, the optimizer can also move the

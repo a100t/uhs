@@ -2,6 +2,8 @@
 -- increasing fresh IDs give a balanced tree without rotations.
 module Uhs.Index where
 
+import Data.List (foldl')
+
 data Index a = Vacant | Branch (Maybe a) (Index a) (Index a)
 
 findId :: Int -> Index a -> Maybe a
@@ -34,7 +36,7 @@ indexIds = foldr (\(k, v) rest -> putId k v rest) Vacant
 type Names a = Index [(String, a)]
 
 nameHash :: String -> Int
-nameHash = foldl (\n c -> (n * 31 + fromEnum c) `rem` 65521) 0
+nameHash key = foldl' (\n code -> (n * 31 + code) `rem` 65521) 0 (map fromEnum key)
 
 indexNames :: [(String, a)] -> Names a
 indexNames = foldr insertName Vacant

@@ -79,7 +79,7 @@ foldl' :: Foldable t => (b -> a -> b) -> b -> t a -> b
 foldl' f z xs = go z (Fold.toList xs)
   where
     go b [] = b
-    go b (a:as) = let next = f b a in seq next (go next as)
+    go b (a:as) = b `seq` (let next = f b a in seq next (go next as))
 foldl1' f [] = error "foldl1': empty list"
 foldl1' f (x:xs) = foldl' f x xs
 foldl1 f [] = error "foldl1: empty list"

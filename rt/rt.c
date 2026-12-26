@@ -2173,7 +2173,8 @@ static W uhs_b_andor(UhsRT *rt, W xs, int is_and) {
 static W uhs_fold_input(UhsRT *rt, W *argv, int label) {
   W s[] = {argv[0],argv[1],argv[2],argv[3],0};
   UhsFrame frame = {rt->frames,s,5};
-  const UhsFoldStep *step = uhs_fold_steps;
+  const UhsFoldStep *step = NULL;
+  int op = 0;
   int filter = label == L_FOLD_FILTER || label == L_FILTER_PACKED;
   int map = !filter && s[2] != (W)uhs_fun_id;
   UhsPacked input = {0};
@@ -2196,19 +2197,33 @@ static W uhs_fold_input(UhsRT *rt, W *argv, int label) {
     if (filter) {
       if (!uhs_expect_bool(rt,uhs_apply(rt,s[2],s[4]))) continue;
     }
-    if (first && step) {
-      /* Enter the function only when an update is actually required.
-         The table contains static nodes, never moving heap pointers. */
+    if (first) {
+      /* Only the first accepted item demands the step. Machine arithmetic
+         demands the accumulator first. Overloaded operations do not have
+         these closure identities and keep their ordinary calling convention. */
       s[0] = uhs_eval(rt,s[0]);
-      while (step->closure && (W)step->closure != s[0]) ++step;
-      if (!step->closure) step = NULL;
+      if (s[0] == (W)uhs_fun_add) op = L_ADD;
+      else if (s[0] == (W)uhs_fun_sub) op = L_SUB;
+      else if (s[0] == (W)uhs_fun_mul) op = L_MUL;
+      else if (uhs_fold_steps) {
+        step = uhs_fold_steps;
+        while (step->closure && (W)step->closure != s[0]) ++step;
+        if (!step->closure) step = NULL;
+      }
     }
-    if (step) {
-      if (first && !step->item_first) acc = uhs_force_bits(rt,s[1]);
-      if (map) s[4] = uhs_apply(rt,s[2],s[4]);
-      uint64_t item = uhs_force_bits(rt,s[4]);
-      if (first && step->item_first) acc = uhs_force_bits(rt,s[1]);
-      acc = step->apply(rt,acc,item);
+    if (step || op) {
+      int item_first = step && step->item_first;
+      if (first && !item_first) acc = uhs_force_bits(rt,s[1]);
+      uint64_t item;
+      if (map && (s[4] & 3) == 3 && (s[2] == (W)uhs_fun_fromEnum || s[2] == (W)uhs_fun_ord))
+        item = UHS_CHARVAL(s[4]);
+      else {
+        if (map) s[4] = uhs_apply(rt,s[2],s[4]);
+        item = uhs_force_bits(rt,s[4]);
+      }
+      if (first && item_first) acc = uhs_force_bits(rt,s[1]);
+      if (step) acc = step->apply(rt,acc,item);
+      else acc = op == L_ADD ? acc + item : op == L_SUB ? acc - item : acc * item;
     } else {
       if (map) s[4] = uhs_defer(rt,s[2],s[4],0);
       rt->ar[0] = s[1]; rt->ar[1] = s[4];
@@ -2217,7 +2232,7 @@ static W uhs_fold_input(UhsRT *rt, W *argv, int label) {
     first = 0;
   }
   rt->frames = frame.next;
-  return !first && step ? uhs_mk_int(rt,uhs_bits_to_i64(acc)) : s[1];
+  return step || op ? uhs_mk_int(rt,uhs_bits_to_i64(acc)) : s[1];
 }
 
 /* Write backwards from a one-past pointer. Even INT64_MIN fits in 20
