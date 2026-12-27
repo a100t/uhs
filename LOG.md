@@ -65,13 +65,13 @@ the embedded runtime sources for development.
 
 ### Verified on x86-64 Windows, MinGW GCC 16.1.0
 
-The previous-seed bootstrap and `./build verify` reproduced the 6,165,811-byte
+The previous-seed bootstrap and `./build verify` reproduced the 6,119,581-byte
 C seed. It passed `gcc -std=c99 -pedantic-errors -fsyntax-only bootstrap/uhs.c`.
 All 79 frontend/renamer/type/Core unit tests and both direct runtime and ABI
 tests passed. The C-built compiler passed 13 diagnostics, 82 optimized
 programs and 81 unoptimized programs under GC stress. Only `Fusion` is
 skipped without optimization: its largest range contains 2^64 elements.
-GHC 9.8.4 agreed with this seed on 169 parity cases under the matrix
+GHC 9.8.4 agreed with this seed on 170 parity cases under the matrix
 above and on the four Hackage probes under GC stress. The suite caught
 incorrect prefix-minus binding, broken left sections, lossy Double output,
 escaping and empty-list/tuple rendering errors, invalid entry types, invalid
@@ -92,7 +92,37 @@ literal `float2Double (double2Float 1.1)` GHC 9.8.4 printed `1.1` at -O2
 and `1.100000023841858` at -O0; UHS retained the single-precision rounding
 in both modes. The runtime-input version agrees across the tested builds.
 
-### Batching already-constructed list cells
+### Comparing lazy strings with literals
+
+`Emit` compares a `String` directly with literal data in guards and
+Boolean results. It uses the same ASCII or counted scalar representation
+as the string builder. `EGraph` can also compare `take n xs` with an
+`n`-character literal without inspecting the tail after the prefix, and
+turn `elem` and `notElem` on up to eight string literals into ordered
+tests. The latter requires the library binding, primitive equality and
+a variable as the shared search key. Rebuild the split runtime with
+`./build runtime` for the new comparison entry points.
+
+`LiteralOrder` covers operand order, lazy heads and tails, Unicode, NULs,
+short-circuiting and fallbacks. The direct C test forces collection while
+entering a character and checks that comparing a fully evaluated string
+does not allocate. The GHC-built compiler reproduced the seed. Unmodified
+Koka 3.2.2 passed the native, Node and diagnostic checks.
+
+On identical sources, `3cb25c8` vs this compiler emitted 6,210,638 vs
+6,130,847 module bytes and allocated 5,152,318,112 vs 4,666,400,296 bytes.
+GC copied 5,804,686,440 vs 5,267,138,848 bytes in 259 vs 221 collections.
+Three alternating runs per release compiler gave median self-emission
+times of 43.974 vs 37.552 s and median peak working sets of 245.7 vs
+245.4 MiB. The executable shrank from 4,793,856 to 4,727,808 bytes.
+
+`LogLevels` at `z` used 61,953,312 vs 5,870,664 managed bytes and 29 vs
+two collections. Twelve rotating runs including startup (old/new `-Os`,
+GHC 9.8.4 `-O2`) gave medians of 122.51/57.85/51.27 ms. `LinePieces`
+used 57,473,592 bytes in both UHS builds, with 351.17/349.07/113.63 ms
+medians. All three builds agreed at `!`, `T` and `z` for both workloads.
+
+### Batching already-constructed list cells (`3cb25c8`)
 
 `rt/rt.c` now reserves space for up to 16 cons cells in append, eight
 cells with separate delayed heads in map, and 256 cells in reverse. A

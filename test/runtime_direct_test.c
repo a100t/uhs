@@ -174,6 +174,10 @@ static void check_strings(UhsRT *rt) {
     const char *s = octets + (1025 - count);
     for (int wide = 0; wide <= 1; ++wide) {
       xs = wide ? uhs_mk_chars(rt,chars,count) : uhs_mk_string(rt,s);
+      size_t before = rt->alloced;
+      check((wide ? uhs_cmp_chars(rt,xs,chars,count,0) : uhs_cmp_string(rt,xs,s,0)) == 0,
+            "literal comparison");
+      check(rt->alloced == before,"comparison materialized a literal");
       for (size_t i = 0; i < count; ++i) {
         if (i % 127 == 1) uhs_gc(rt);
         uint32_t expected = wide ? chars[i] : (unsigned char)s[i];
@@ -199,6 +203,26 @@ static void check_strings(UhsRT *rt) {
   }
   check(xs == suffix,"appended suffix identity");
   rt->roots = root.next;
+}
+
+/* Entering the first character forces a collection. Its tail must survive
+   even when the caller no longer holds the original list. */
+static void check_literal_order(UhsRT *rt) {
+  const uint32_t text[] = {'*',0,0x1f680};
+  W s[2] = {0};
+  UhsFrame frame = {rt->frames,s,2};
+  rt->frames = &frame;
+  s[0] = uhs_mk_chars(rt,text+1,2);
+  s[1] = uhs_closure(rt,&i_gc_thunk);
+  s[1] = uhs_defer(rt,uhs_builtin("chr"),s[1],0);
+  W xs = uhs_mk_cons(rt,s[1],s[0]);
+  rt->frames = frame.next;
+  check(uhs_cmp_chars(rt,xs,text,3,0) == 0,"literal comparison across GC");
+  xs = uhs_mk_cons(rt,uhs_builtin("undefined"),uhs_builtin("undefined"));
+  check(uhs_cmp_string(rt,xs,"",0) > 0,"empty literal entered a head");
+  xs = uhs_mk_cons(rt,UHS_MKCHAR('a'),uhs_builtin("undefined"));
+  check(uhs_cmp_string(rt,xs,"b",0) < 0,"mismatch entered a tail");
+  check(uhs_cmp_string(rt,xs,"a",1) == 0,"prefix entered a tail");
 }
 
 /* Force GC while creating the result, then keep only a suffix and one
@@ -543,6 +567,7 @@ int main(int argc, char **argv) {
   check_packed_folds(rt);
   check_list_fold(rt);
   check_strings(rt);
+  check_literal_order(rt);
   check_list_runs(rt);
   check_survivors(rt);
   puts("runtime_direct_test: ok");

@@ -358,6 +358,15 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
       in (c:cs,g2)
     fuse _ (App (Var "++") (App (Var "show") value)) rest = [call "shows" value rest]
     fuse _ (App (Var "++") xs) rest = [e | Just e <- [prefix 8 xs rest]]
+    -- A comparison with an exactly matching take bound must stop without
+    -- testing the next list cell. An unequal bound keeps ordinary equality.
+    fuse _ (App (Var "==") lit@(Lit (LString s))) xs = taken s lit xs
+    fuse _ (App (Var "==") xs) lit@(Lit (LString s)) = taken s lit xs
+    -- Open only a short, literal list with the primitive Eq dictionary.
+    -- Reusing a variable preserves sharing and || retains the search order.
+    fuse _ (App (App (Var f) (Var "==")) key@(Var _)) xs
+      | Just name <- lookup f prelude, name == "elem" || name == "notElem" =
+        [if name == "elem" then test else App (Var "not") test | Just test <- [member 8 key xs]]
     -- Library foldl' takes a hidden Foldable conversion. Only the exact
     -- list dictionary may bypass it. The library and proved loops share
     -- the same bounded producer and scalar-step checks.
@@ -389,6 +398,13 @@ optimizeModule prelude (TypeInfo env) ds core@(CoreModule binds cons) = do
     prefix _ (Var "[]") rest = Just rest
     prefix n (App (App (Var ":") h) t) rest | n > 0 = fmap (call ":" h) (prefix (n-1) t rest)
     prefix _ _ _ = Nothing
+    taken s lit (App (App (Var f) (Lit (LInt n))) xs)
+      | lookup f prelude == Just "take", n == length s = [call "\0prefixEq" xs lit]
+    taken _ _ _ = []
+    member _ _ (Var "[]") = Just (Var "False")
+    member n key (App (App (Var ":") lit@(Lit (LString _))) xs) | n > 0 =
+      fmap (call "||" (call "==" key lit)) (member (n-1) key xs)
+    member _ _ _ = Nothing
     range env (Var n) = [(view,0) | Just (RangeView view) <- [lookup n env]]
     range env (App (App (Var dropFn) (Lit (LInt k))) (Var n)) | lookup dropFn prelude == Just "drop" =
       [(view,max 0 k) | Just (RangeView view) <- [lookup n env]]

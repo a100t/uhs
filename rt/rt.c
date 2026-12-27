@@ -1317,7 +1317,7 @@ static double uhs_expect_double(UhsRT *rt, W v) {
   return uhs_double_val(v);
 }
 
-static W uhs_bool(int value) { return value ? UHS_TRUE : UHS_FALSE; }
+W uhs_bool(int value) { return value ? UHS_TRUE : UHS_FALSE; }
 
 static int64_t uhs_int_add(int64_t a, int64_t b) {
   return uhs_bits_to_i64((uint64_t)a + (uint64_t)b);
@@ -1840,6 +1840,36 @@ static int uhs_text_cmp(W a, W b) {
   return (x > y) - (x < y);
 }
 
+/* Compare a lazy String with stable literal data. Only a full comparison
+   needs the final spine test. Never enter the first excess head. */
+static int uhs_compare_units(UhsRT *rt, W xs, const void *s, size_t n, enum UhsUnits kind, int prefix) {
+  UhsRoot root;
+  int order;
+  uhs_push_root(rt,&root,&xs);
+  for (size_t i = 0;; ++i) {
+    if (prefix && i == n) { order = 0; break; }
+    int tag = uhs_match_tag(rt,&xs);
+    if (tag == 3) { order = i == n ? 0 : -1; break; }
+    if (tag != 2) uhs_die("comparison: expected String");
+    if (i == n) { order = 1; break; }
+    W head = ((W *)xs)[1];
+    xs = ((W *)xs)[2]; /* keep the tail rooted while entering the head */
+    uint32_t x = (head & 3) == 3 ? UHS_CHARVAL(head) : uhs_expect_char(rt,head);
+    uint32_t y = kind == UHS_SCALARS ? ((const uint32_t *)s)[i] : ((const unsigned char *)s)[i];
+    if (x != y) { order = x < y ? -1 : 1; break; }
+  }
+  uhs_pop_root(rt,&root);
+  return order;
+}
+
+int uhs_cmp_string(UhsRT *rt, W xs, const char *s, int prefix) {
+  return uhs_compare_units(rt,xs,s,strlen(s),UHS_OCTETS,prefix);
+}
+
+int uhs_cmp_chars(UhsRT *rt, W xs, const uint32_t *s, size_t count, int prefix) {
+  return uhs_compare_units(rt,xs,s,count,UHS_SCALARS,prefix);
+}
+
 static int uhs_compare(UhsRT *rt, W a, W b) {
   UhsRoot ra, rb;
   int result;
@@ -1924,12 +1954,9 @@ static int uhs_equal(UhsRT *rt, W a, W b) {
     if (ia->tag == 3) { result = 1; break; }
     if (ia->tag == 2 && ia->size == 2 && ib->size == 2) {
       W ah = ((W *)a)[1], bh = ((W *)b)[1];
-      UhsRoot rah, rbh;
-      uhs_push_root(rt, &rah, &ah);
-      uhs_push_root(rt, &rbh, &bh);
-      result = uhs_equal(rt, ah, bh);
-      uhs_pop_root(rt, &rbh);
-      uhs_pop_root(rt, &rah);
+      /* Immediates have unique representations. The recursive entry roots
+         its own arguments; reload both tails from our roots afterwards. */
+      result = UHS_ISIMM(ah) && UHS_ISIMM(bh) ? ah == bh : uhs_equal(rt,ah,bh);
       if (!result) break;
       a = ((W *)a)[2];
       b = ((W *)b)[2];

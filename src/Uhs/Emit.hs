@@ -707,6 +707,10 @@ emitKnown _ env bs "++" [LLit (LString text),rest] = do
   (code,slot) <- emitExpr env bs rest
   result <- freshTemp
   pure (code ++ "  " ++ temp result ++ " = " ++ stringLiteral text (Just slot) ++ ";\n",result)
+emitKnown _ env bs op [a,b] | Just test <- literalTest env bs op a b = do
+  (code,expr) <- test
+  result <- freshTemp
+  pure (code ++ "  " ++ temp result ++ " = uhs_bool(" ++ expr ++ ");\n",result)
 emitKnown _ env bs op [a,b] | op == "min" || op == "max" = do
   (ca,x) <- emitExpr env bs a
   (cb,y) <- emitExpr env bs b
@@ -813,6 +817,7 @@ saturated :: ModEnv -> [(String, Int)] -> LExpr -> [LExpr] -> Maybe (String, [LE
 saturated env bs (LApp f a) args = saturated env bs f (a : args)
 saturated _ _ (LVar "\0polyRange") args | length args == 5 = Just ("\0polyRange",args)
 saturated _ _ (LVar "\0periodicSum") args | length args == 4 = Just ("\0periodicSum",args)
+saturated _ _ (LVar "\0prefixEq") args@[_,LLit (LString _)] = Just ("\0prefixEq",args)
 saturated env bs (LVar name) args = case lookup name bs of
   Just _ -> Nothing
   Nothing -> case findName name (closureTable env) of
@@ -841,16 +846,19 @@ emitLiteral result literal = case literal of
 
 stringLiteral :: String -> Maybe Int -> String
 stringLiteral [] rest = maybe "uhs_mk_nil(rt)" temp rest
-stringLiteral text rest
-  -- Ordinary ASCII fits in a C literal. Keep counted code points for
-  -- embedded NULs, non-ASCII and strings beyond C99's translation limit.
-  | length text <= 2047 && all printable text = build "string" ("\"" ++ cEscape text ++ "\"")
-  | otherwise = build "chars" ("(const uint32_t[]){"
+stringLiteral text rest = case stringData text of
+  (kind,args) -> case rest of
+    Nothing -> "uhs_mk_" ++ kind ++ "(rt, " ++ args ++ ")"
+    Just slot -> "uhs_prepend_" ++ kind ++ "(rt, " ++ args ++ "," ++ temp slot ++ ")"
+
+-- Construction and comparison must use the same encoding. Keep counted
+-- code points for NULs, non-ASCII and strings beyond C99's literal limit.
+stringData :: String -> (String,String)
+stringData text
+  | length text <= 2047 && all printable text = ("string","\"" ++ cEscape text ++ "\"")
+  | otherwise = ("chars","(const uint32_t[]){"
     ++ concatMap (\c -> show (fromEnum c) ++ ",") text ++ "}, " ++ show (length text))
   where
-    build kind args = case rest of
-      Nothing -> "uhs_mk_" ++ kind ++ "(rt, " ++ args ++ ")"
-      Just slot -> "uhs_prepend_" ++ kind ++ "(rt, " ++ args ++ "," ++ temp slot ++ ")"
     printable c = c == '\n' || c == '\t' || (c >= ' ' && c <= '~')
 
 cIntLiteral :: Int -> String
@@ -1020,8 +1028,26 @@ emitTest env bs = branch False
       (code,test) <- condition env bs e
       pure (code ++ "  if (" ++ (if sense then "" else "!") ++ test ++ ") goto " ++ cLabel label ++ ";\n")
 
+-- A literal fixes the other operand of a primitive comparison to String.
+-- Compare the dynamic list once; swap the sign test for a literal on the left.
+literalTest :: ModEnv -> [(String,Int)] -> String -> LExpr -> LExpr -> Maybe (EM (String,String))
+literalTest env bs op a b = case (a,b) of
+  (_,LLit (LString s)) | op == "\0prefixEq" -> Just (test a s False "==" ",1")
+  (_,LLit (LString s)) | primitive -> Just (test a s False cmp ",0")
+  (LLit (LString s),_) | primitive -> Just (test b s True cmp ",0")
+  _ -> Nothing
+  where
+    primitive = op `elem` ["==","/=","<",">","<=",">="]
+    cmp = if op == "/=" then "!=" else op
+    test value text left symbol mode = do
+      (code,slot) <- emitExpr env bs value
+      let (kind,args) = stringData text
+          order = "uhs_cmp_" ++ kind ++ "(rt," ++ temp slot ++ "," ++ args ++ mode ++ ")"
+      pure (code,"(" ++ (if left then "0" ++ symbol ++ order else order ++ symbol ++ "0") ++ ")")
+
 condition :: ModEnv -> [(String,Int)] -> LExpr -> EM (String,String)
 condition env bs test = case test of
+  LApp (LApp (LVar op) a) b | Just check <- literalTest env bs op a b -> check
   LApp (LApp (LVar op) a) b | op `elem` ["==","/=","<",">","<=",">="],
     Just (fn,_) <- lookup op fastBuiltins -> do
       (left,x) <- emitExpr env bs a
